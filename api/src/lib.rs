@@ -1442,9 +1442,9 @@ async fn get_lists_summary(State(state): State<ApiState>) -> Json<ListsSummaryRe
 }
 
 async fn sync_sources(State(state): State<ApiState>) -> Json<SuccessResponse> {
-    let updater_clone = state.updater.clone();
-    let l1_cache = state.l1_cache.clone();
-    let l2_cache = state.l2_cache.clone();
+    let updater_clone = state.updater;
+    let l1_cache = state.l1_cache;
+    let l2_cache = state.l2_cache;
     tokio::spawn(async move {
         if let Err(error) = updater_clone.ensure_current_sources().await {
             error!("Source sync failed: {error}");

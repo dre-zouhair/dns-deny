@@ -371,7 +371,7 @@ mod tests {
         let authority = Record::from_rdata(
             Name::root(),
             10,
-            hickory_proto::rr::RData::NS(hickory_proto::rr::rdata::NS(name.clone())),
+            hickory_proto::rr::RData::NS(hickory_proto::rr::rdata::NS(name)),
         );
         let mut response = CachedResponse::new(
             ResponseCode::NoError,
@@ -431,8 +431,8 @@ mod tests {
             qtype: RecordType::MX,
             qclass: DNSClass::IN,
         };
-        assert!(l1.insert(key2.clone(), resp.clone()));
-        assert!(l1.insert(key3.clone(), resp.clone()));
+        assert!(l1.insert(key2, resp.clone()));
+        assert!(l1.insert(key3, resp));
         assert!(l1.len() <= 2);
     }
 }

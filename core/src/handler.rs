@@ -172,7 +172,7 @@ static LAST_RATE_LIMIT_WARNING_MS: AtomicU64 = AtomicU64::new(0);
 
 fn rate_limiter() -> &'static RateLimiterSet {
     RATE_LIMITER.get_or_init(|| {
-        let config = RATE_LIMIT_CONFIG.get().cloned().unwrap_or(RateLimitConfig {
+        let config = RATE_LIMIT_CONFIG.get().copied().unwrap_or(RateLimitConfig {
             limit_per_window: 1000,
             max_entries: 100000,
             window_duration: Duration::from_secs(1),

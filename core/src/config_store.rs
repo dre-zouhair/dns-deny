@@ -419,7 +419,7 @@ mod tests {
         let store = ConfigStore::open(&db_path).unwrap();
         store.insert_seed(&config).unwrap();
 
-        let mut updated = config.clone();
+        let mut updated = config;
         updated.enforce_safesearch = !updated.enforce_safesearch;
         let rev = store.update_config(&updated, 1, "test:update").unwrap();
         assert_eq!(rev, 2);
