@@ -1262,6 +1262,50 @@ impl RequestHandler for DnsHandler {
                 )
                 .await;
         }
+        if request.metadata.op_code != hickory_proto::op::OpCode::Query {
+            return self
+                .send_dns_response(
+                    request,
+                    response_handle,
+                    Self::response_metadata(request, ResponseCode::NotImp, false),
+                    &[],
+                    &[],
+                    &[],
+                )
+                .await;
+        }
+        let request_info = match request.request_info() {
+            Ok(info) => info,
+            Err(_) => {
+                let metadata = Self::response_metadata(request, ResponseCode::FormErr, false);
+                return self
+                    .send_dns_response(request, response_handle, metadata, &[], &[], &[])
+                    .await;
+            }
+        };
+        if request_info.query.query_class() != DNSClass::IN {
+            let metadata = Self::response_metadata(request, ResponseCode::NotImp, false);
+            return self
+                .send_dns_response(request, response_handle, metadata, &[], &[], &[])
+                .await;
+        }
+        let query_type = request_info.query.query_type();
+        let meta_error = match query_type {
+            RecordType::AXFR | RecordType::IXFR => Some(ResponseCode::NotImp),
+            // RecordType::Unknown(249) is TKEY (RFC 2930), not exposed as a named variant.
+            RecordType::OPT | RecordType::TSIG | RecordType::Unknown(249) => {
+                Some(ResponseCode::FormErr)
+            }
+            _ => None,
+        };
+        if let Some(code) = meta_error {
+            let metadata = Self::response_metadata(request, code, false);
+            return self
+                .send_dns_response(request, response_handle, metadata, &[], &[], &[])
+                .await;
+        }
+        let name = request_info.query.name();
+        let original_query = request_info.query.original();
         if let Err(error) = self.updater.ensure_current_sources().await {
             error!("Cannot reconcile filtering sources: {error}");
             return self
@@ -1329,27 +1373,6 @@ impl RequestHandler for DnsHandler {
             }
         }
 
-        let request_info = match request.request_info() {
-            Ok(info) => info,
-            Err(_) => {
-                let metadata = Self::response_metadata(request, ResponseCode::FormErr, false);
-                return self
-                    .send_dns_response(request, response_handle, metadata, &[], &[], &[])
-                    .await;
-            }
-        };
-
-        if request_info.query.query_class() != DNSClass::IN {
-            let metadata = Self::response_metadata(request, ResponseCode::NotImp, false);
-            return self
-                .send_dns_response(request, response_handle, metadata, &[], &[], &[])
-                .await;
-        }
-
-        let name = request_info.query.name();
-        let query_type = request_info.query.query_type();
-
-        let original_query = request_info.query.original();
         let dnssec_ok = request
             .edns
             .as_ref()

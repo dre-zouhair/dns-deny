@@ -566,3 +566,56 @@ async fn edns_badvers_and_no_option_echo() {
     assert_eq!(resp_edns.max_payload(), 1232);
     assert!(resp_edns.options().as_ref().is_empty());
 }
+
+#[tokio::test]
+async fn rejects_non_query_opcodes_and_meta_qtypes() {
+    use hickory_proto::op::OpCode;
+
+    let mock = DnsMock::start().await.unwrap();
+    let harness = Harness::start(&mock, |_| {}).await;
+
+    let send_raw = |req: Message| {
+        let addr = harness.address;
+        async move {
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            socket.send_to(&req.to_vec().unwrap(), addr).await.unwrap();
+            let mut bytes = [0; 4096];
+            let (len, _) =
+                tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut bytes))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            Message::from_bytes(&bytes[..len]).unwrap()
+        }
+    };
+
+    // Non-Query opcode (e.g. Notify) returns NotImp.
+    let mut notify = Message::query();
+    notify.metadata.op_code = OpCode::Notify;
+    notify.add_query(Query::query(
+        Name::from_ascii("example.com.").unwrap(),
+        RecordType::SOA,
+    ));
+    let resp = send_raw(notify).await;
+    assert_eq!(resp.metadata.response_code, ResponseCode::NotImp);
+    assert_eq!(mock.request_count("example.com.", RecordType::SOA).await, 0);
+
+    // Meta-QTYPEs are rejected without forwarding upstream.
+    for (qtype, expected) in [
+        (RecordType::AXFR, ResponseCode::NotImp),
+        (RecordType::IXFR, ResponseCode::NotImp),
+        (RecordType::OPT, ResponseCode::FormErr),
+        (RecordType::TSIG, ResponseCode::FormErr),
+        (RecordType::Unknown(249), ResponseCode::FormErr),
+    ] {
+        let mut req = Message::query();
+        req.metadata.recursion_desired = true;
+        req.add_query(Query::query(
+            Name::from_ascii("meta.example.").unwrap(),
+            qtype,
+        ));
+        let resp = send_raw(req).await;
+        assert_eq!(resp.metadata.response_code, expected, "qtype={qtype:?}");
+        assert_eq!(mock.request_count("meta.example.", qtype).await, 0);
+    }
+}
