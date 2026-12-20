@@ -1594,8 +1594,11 @@ async fn update_doh_config(
     Json(payload): Json<DohConfigDto>,
 ) -> Result<Json<SuccessResponse>, (StatusCode, Json<ErrorResponse>)> {
     let replacement = if payload.encrypted_upstream_enabled {
+        let mut urls = Vec::with_capacity(1 + payload.doh_upstreams.len());
+        urls.push(payload.encrypted_upstream_url.clone());
+        urls.extend(payload.doh_upstreams.iter().cloned());
         Some(Arc::new(
-            core_dns::doh::DohClient::new(payload.encrypted_upstream_url.clone()).map_err(|e| {
+            core_dns::doh::DohClient::with_upstreams(urls).map_err(|e| {
                 (
                     StatusCode::BAD_REQUEST,
                     Json(ErrorResponse {

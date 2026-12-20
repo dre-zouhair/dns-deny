@@ -4184,6 +4184,97 @@ async fn test_custom_doh_supports_dnssec_validation_and_persists_settings() {
 }
 
 #[tokio::test]
+async fn test_update_doh_config_validates_and_applies_doh_upstreams() {
+    let port = free_port().await;
+    let config = make_test_config(port, 1000);
+    let temp_dir = tempfile::tempdir().unwrap();
+    let state_db = temp_dir.path().join("state.db");
+    let store = core_dns::config_store::ConfigStore::open(&state_db).unwrap();
+    let revision = store.insert_seed(&config).unwrap();
+    let config_handle =
+        Arc::new(core_dns::config::ConfigHandle::new_persistent(store, config, revision).unwrap());
+    let engine = make_engine();
+    let updater = Arc::new(BlocklistUpdater::new_with_dir(
+        engine.clone(),
+        vec![],
+        temp_dir.path().to_path_buf(),
+    ));
+    let l1_cache = Arc::new(core_dns::cache::l1::L1Cache::new(100));
+    let l2_cache = core_dns::cache::l2::L2Cache::new(64 * 1024 * 1024);
+    let network_tracker = Arc::new(core_dns::network::NetworkTracker::new());
+    let doh_client = Arc::new(arc_swap::ArcSwapOption::empty());
+
+    api::start_admin_api_with_doh(
+        config_handle.clone(),
+        updater,
+        l1_cache,
+        l2_cache,
+        None,
+        network_tracker,
+        doh_client.clone(),
+    )
+    .await
+    .expect("Failed to start admin API");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let base = format!("http://127.0.0.1:{port}");
+    let client = auth_client();
+
+    // Invalid backup URL in doh_upstreams must be rejected without touching the live client.
+    let bad = client
+        .post(format!("{base}/api/v1/config/doh"))
+        .bearer_auth("test-secret-key")
+        .json(&serde_json::json!({
+            "encrypted_upstream_enabled": true,
+            "encrypted_upstream_allow_plaintext_fallback": false,
+            "encrypted_upstream_url": "https://1.1.1.1/dns-query",
+            "doh_upstreams": ["http://insecure.example/dns-query"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(doh_client.load().is_none());
+    assert!(!config_handle.load().encrypted_upstream_enabled);
+
+    // Valid primary + backup URLs (with duplicate primary) are applied live in order and deduplicated.
+    let ok = client
+        .post(format!("{base}/api/v1/config/doh"))
+        .bearer_auth("test-secret-key")
+        .json(&serde_json::json!({
+            "encrypted_upstream_enabled": true,
+            "encrypted_upstream_allow_plaintext_fallback": false,
+            "encrypted_upstream_url": "https://1.1.1.1/dns-query",
+            "doh_upstreams": [
+                "https://1.1.1.1/dns-query",
+                "https://dns.google/dns-query",
+                "https://dns.quad9.net/dns-query"
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
+    let live = doh_client.load_full().expect("live DoH client must be set");
+    assert_eq!(
+        live.urls(),
+        &[
+            "https://1.1.1.1/dns-query".to_string(),
+            "https://dns.google/dns-query".to_string(),
+            "https://dns.quad9.net/dns-query".to_string(),
+        ]
+    );
+    assert_eq!(
+        config_handle.load().doh_upstreams,
+        vec![
+            "https://1.1.1.1/dns-query".to_string(),
+            "https://dns.google/dns-query".to_string(),
+            "https://dns.quad9.net/dns-query".to_string(),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn test_proxy_login_quota_uses_the_verified_client_and_ignores_spoofed_prefixes() {
     let port = free_port().await;
     let mut config = make_test_config(port, 1000);
