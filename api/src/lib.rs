@@ -3842,16 +3842,34 @@ async fn get_diagnostics(
         details: core_details,
     });
 
+    let mut probe_tasks = tokio::task::JoinSet::new();
+    for (index, up) in conf.upstreams.iter().enumerate() {
+        let addr = resolve_upstream_socket_addr(&up.address, &up.protocol);
+        probe_tasks.spawn(async move {
+            let reachable = match addr {
+                Some(addr) => tokio::time::timeout(
+                    Duration::from_millis(400),
+                    tokio::net::TcpStream::connect(addr),
+                )
+                .await
+                .is_ok_and(|res| res.is_ok()),
+                None => false,
+            };
+            (index, reachable)
+        });
+    }
+    let mut reachability = vec![false; conf.upstreams.len()];
+    while let Some(res) = probe_tasks.join_next().await {
+        if let Ok((index, reachable)) = res {
+            reachability[index] = reachable;
+        }
+    }
+
     let mut upstream_details = HashMap::new();
     let mut reachable_upstreams = 0;
     let mut upstream_list = Vec::new();
 
-    for up in &conf.upstreams {
-        let is_reachable = if let Ok(addr) = up.address.parse::<SocketAddr>() {
-            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok()
-        } else {
-            true
-        };
+    for (up, is_reachable) in conf.upstreams.iter().zip(reachability) {
         if is_reachable {
             reachable_upstreams += 1;
         }
@@ -3979,8 +3997,10 @@ async fn get_diagnostics(
     );
 
     let (log_status, log_msg) = if conf.logging_enabled {
-        let db_file = std::path::Path::new(&conf.logging_db_path);
-        let db_size = db_file.metadata().map(|m| m.len()).unwrap_or(0);
+        let db_size = tokio::fs::metadata(&conf.logging_db_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
         logger_details.insert("db_size_bytes".to_string(), serde_json::json!(db_size));
         (
             "pass".to_string(),
@@ -4211,6 +4231,46 @@ async fn probe_domain(
         verdict: verdict.into(),
         reason,
     }))
+}
+
+fn resolve_upstream_socket_addr(address: &str, protocol: &str) -> Option<SocketAddr> {
+    let parsed = core_dns::config::parse_upstream_address(address).ok()?;
+    let default_port = match protocol {
+        "dot" => 853,
+        "doh" => 443,
+        _ => 53,
+    };
+    Some(SocketAddr::new(
+        parsed.ip,
+        parsed.port.unwrap_or(default_port),
+    ))
+}
+
+#[cfg(test)]
+mod diagnostics_probe_tests {
+    use super::resolve_upstream_socket_addr;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    #[test]
+    fn resolves_bare_and_explicit_upstream_addresses() {
+        assert_eq!(
+            resolve_upstream_socket_addr("1.1.1.1", "udp"),
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53))
+        );
+        assert_eq!(
+            resolve_upstream_socket_addr("1.1.1.1", "dot"),
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 853))
+        );
+        assert_eq!(
+            resolve_upstream_socket_addr("::1", "doh"),
+            Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443))
+        );
+        assert_eq!(
+            resolve_upstream_socket_addr("[::1]:5353", "tcp"),
+            Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 5353))
+        );
+        assert_eq!(resolve_upstream_socket_addr("not-an-ip", "udp"), None);
+    }
 }
 
 #[cfg(test)]
