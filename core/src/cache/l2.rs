@@ -1,6 +1,5 @@
 use crate::cache::{CacheKey, CachedResponse};
-use hickory_proto::rr::Record;
-use hickory_proto::serialize::binary::BinEncodable;
+use hickory_proto::rr::{RData, Record};
 use moka::Expiry;
 use moka::future::Cache;
 use std::mem::size_of;
@@ -14,21 +13,54 @@ fn add_weight(total: &mut u32, amount: usize) {
     *total = total.saturating_add(amount);
 }
 
-fn record_weight(record: &Record) -> usize {
-    // `Record::to_bytes` includes the owner name, type, class, TTL, and the
-    // encoded RDATA.  Keep the struct itself and its owned allocations in the
-    // estimate as well; moka's capacity is an accounting budget, not a wire
-    // protocol limit.
-    size_of::<Record>()
-        .saturating_add(record.name.len())
-        .saturating_add(record.data.to_bytes().map_or(0, |bytes| bytes.len()))
+/// Estimates heap-owned bytes inside `RData` without wire-encoding or allocating.
+fn rdata_heap_weight(data: &RData) -> usize {
+    match data {
+        RData::A(_) | RData::AAAA(_) => 0,
+        RData::NULL(null) => null.anything.len(),
+        RData::CNAME(name) => name.0.len(),
+        RData::NS(name) => name.0.len(),
+        RData::PTR(name) => name.0.len(),
+        RData::ANAME(name) => name.0.len(),
+        RData::MX(mx) => mx.exchange.len(),
+        RData::TXT(txt) => txt
+            .txt_data
+            .iter()
+            .fold(0usize, |acc, part| acc.saturating_add(part.len())),
+        RData::SOA(soa) => soa.mname.len().saturating_add(soa.rname.len()),
+        RData::SRV(srv) => srv.target.len(),
+        RData::CAA(caa) => caa.tag.len().saturating_add(caa.value.len()),
+        RData::HTTPS(https) => https.0.target_name.len().saturating_add(
+            https
+                .0
+                .svc_params
+                .len()
+                .saturating_mul(size_of::<usize>() * 4),
+        ),
+        RData::SVCB(svcb) => svcb.target_name.len().saturating_add(
+            svcb.svc_params
+                .len()
+                .saturating_mul(size_of::<usize>() * 4),
+        ),
+        RData::Unknown { rdata, .. } => rdata.anything.len(),
+        _ => size_of::<RData>(),
+    }
+}
+
+fn record_heap_weight(record: &Record) -> usize {
+    // `size_of::<Record>()` is already accounted for once per Vec slot in
+    // `add_records_weight`; only heap-owned fields are added per record.
+    record
+        .name
+        .len()
+        .saturating_add(rdata_heap_weight(&record.data))
 }
 
 fn add_records_weight(total: &mut u32, records: &[Record], capacity: usize) {
     // A Vec's capacity is retained even when its current length is smaller.
     add_weight(total, capacity.saturating_mul(size_of::<Record>()));
     for record in records {
-        add_weight(total, record_weight(record));
+        add_weight(total, record_heap_weight(record));
     }
 }
 
@@ -209,6 +241,23 @@ mod tests {
 
         assert!(cached_response_weight(&key, &large) > cached_response_weight(&key, &small));
         assert!(cached_response_weight(&key, &large) > 4096);
+    }
+
+    #[test]
+    fn weight_does_not_double_count_record_struct_size() {
+        let key = key();
+        let one_a = vec![record_with_rdata(RData::A(A::new(192, 0, 2, 1)))];
+        let mut capacity = 0;
+        let record_name_len = one_a[0].name.len();
+        capacity += one_a.capacity();
+        let response = CachedResponse {
+            answers: one_a,
+            ..response_with_ttl(60)
+        };
+        let expected_payload =
+            size_of::<CachedResponse>() + capacity * size_of::<Record>() + record_name_len;
+        let expected_weight = (expected_payload + size_of::<CacheKey>() + key.name.len()) * 2;
+        assert_eq!(cached_response_weight(&key, &response), expected_weight as u32);
     }
 
     #[tokio::test]
