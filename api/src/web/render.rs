@@ -233,6 +233,15 @@ pub(super) async fn page_context(
     page: &str,
     fields: &Fields,
 ) -> WebResult<Value> {
+    page_context_with_override(state, page, fields, None).await
+}
+
+pub(super) async fn page_context_with_override(
+    state: &ApiState,
+    page: &str,
+    fields: &Fields,
+    override_section: Option<(&str, String)>,
+) -> WebResult<Value> {
     let (title, description, tabs) = metadata(page);
     let tab = if tabs.iter().any(|(key, _)| key == &fields.get("tab")) {
         fields.get("tab")
@@ -264,13 +273,21 @@ pub(super) async fn page_context(
         _ => vec!["stats"],
     };
     let mut rendered = Vec::new();
+    let mut override_section = override_section;
     for name in sections {
-        let html = match section(state, page, name, fields, "", "").await {
-            Ok(html) => html,
-            Err(error) => TEMPLATES.render_str(
-                "<section id=\"section-{{ page }}-{{ name }}\" class=\"card\"><p class=\"rules-error\" role=\"alert\">{{ error }}</p><a href=\"{{ path }}?tab={{ tab }}\">Reload this page</a></section>",
-                context!(page => page, name => name, error => error, path => page_path(page), tab => tab),
-            ).map_err(|_| "Could not render dashboard error".to_string())?,
+        let html = if override_section
+            .as_ref()
+            .is_some_and(|(target, _)| *target == name)
+        {
+            override_section.take().expect("checked above").1
+        } else {
+            match section(state, page, name, fields, "", "").await {
+                Ok(html) => html,
+                Err(error) => TEMPLATES.render_str(
+                    "<section id=\"section-{{ page }}-{{ name }}\" class=\"card\"><p class=\"rules-error\" role=\"alert\">{{ error }}</p><a href=\"{{ path }}?tab={{ tab }}\">Reload this page</a></section>",
+                    context!(page => page, name => name, error => error, path => page_path(page), tab => tab),
+                ).map_err(|_| "Could not render dashboard error".to_string())?,
+            }
         };
         rendered.push(json!({"name": name, "html": html}));
     }

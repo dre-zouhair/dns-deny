@@ -88,17 +88,7 @@ fn destination(value: &str) -> String {
     }
 }
 
-/// The page to return to after signing in. Background `/ui/*` requests
-/// (polls, streams, form actions) return to the page that issued them.
-fn return_path(req: &Request) -> String {
-    let path = req
-        .uri()
-        .path_and_query()
-        .map_or("/", |value| value.as_str());
-    if !path.starts_with("/ui/") {
-        return destination(path);
-    }
-    let headers = req.headers();
+fn referer_path(headers: &HeaderMap) -> Option<String> {
     headers
         .get(header::REFERER)
         .and_then(|value| value.to_str().ok())
@@ -118,7 +108,32 @@ fn return_path(req: &Request) -> String {
                 .path_and_query()
                 .map(|value| destination(value.as_str()))
         })
-        .unwrap_or_else(|| "/".into())
+}
+
+fn page_from_path(path: &str) -> Option<&'static str> {
+    match path {
+        "/" | "/index.html" => Some("overview"),
+        "/lists.html" => Some("lists"),
+        "/services.html" => Some("services"),
+        "/network.html" => Some("network"),
+        "/config.html" => Some("config"),
+        "/doh.html" => Some("doh"),
+        "/livetail.html" => Some("queries"),
+        _ => None,
+    }
+}
+
+/// The page to return to after signing in. Background `/ui/*` requests
+/// (polls, streams, form actions) return to the page that issued them.
+fn return_path(req: &Request) -> String {
+    let path = req
+        .uri()
+        .path_and_query()
+        .map_or("/", |value| value.as_str());
+    if !path.starts_with("/ui/") {
+        return destination(path);
+    }
+    referer_path(req.headers()).unwrap_or_else(|| "/".into())
 }
 
 async fn guard(State(state): State<ApiState>, req: Request, next: Next) -> Response {
@@ -271,15 +286,8 @@ async fn sign_out(State(state): State<ApiState>, headers: HeaderMap) -> Response
 }
 
 async fn page(State(state): State<ApiState>, OriginalUri(uri): OriginalUri) -> Response {
-    let page = match uri.path() {
-        "/" | "/index.html" => "overview",
-        "/lists.html" => "lists",
-        "/services.html" => "services",
-        "/network.html" => "network",
-        "/config.html" => "config",
-        "/doh.html" => "doh",
-        "/livetail.html" => "queries",
-        _ => return StatusCode::NOT_FOUND.into_response(),
+    let Some(page) = page_from_path(uri.path()) else {
+        return StatusCode::NOT_FOUND.into_response();
     };
     let fields = Fields(serde_urlencoded::from_str(uri.query().unwrap_or("")).unwrap_or_default());
     let context = render::page_context(&state, page, &fields).await;
@@ -357,6 +365,35 @@ async fn action(
             }
             Err(error) => render::failure(&error),
         }
+    } else if page == "shell" {
+        if error.is_empty() && !has_draft && secret.is_empty() {
+            Redirect::to(&referer_path(&headers).unwrap_or_else(|| "/".into())).into_response()
+        } else {
+            let ref_uri = referer_path(&headers).and_then(|value| value.parse::<Uri>().ok());
+            let target_page = ref_uri
+                .as_ref()
+                .and_then(|uri| page_from_path(uri.path()))
+                .unwrap_or("overview");
+            let target_fields = ref_uri
+                .as_ref()
+                .and_then(Uri::query)
+                .and_then(|query| serde_urlencoded::from_str(query).ok())
+                .map(Fields)
+                .unwrap_or_default();
+            let protection_html =
+                render::section_revealing(&state, &page, &section, &draft, &notice, &error, &secret)
+                    .await;
+            match (
+                protection_html,
+                render::page_context_with_override(&state, target_page, &target_fields, None).await,
+            ) {
+                (Ok(protection_html), Ok(mut context)) => {
+                    context["protection"] = json!(protection_html);
+                    render::full(target_page, context)
+                }
+                (Err(error), _) | (_, Err(error)) => render::failure_page(&error),
+            }
+        }
     } else if error.is_empty() && !has_draft && secret.is_empty() {
         Redirect::to(&format!(
             "{}?tab={}#section-{page}-{section}",
@@ -365,26 +402,22 @@ async fn action(
         ))
         .into_response()
     } else {
-        match render::page_context(
+        let override_html =
+            render::section_revealing(&state, &page, &section, &draft, &notice, &error, &secret)
+                .await
+                .ok();
+        match render::page_context_with_override(
             &state,
             &page,
             &Fields(vec![(
                 "tab".into(),
                 render::section_tab(&page, &section).into(),
             )]),
+            override_html.map(|html| (section.as_str(), html)),
         )
         .await
         {
-            Ok(mut context) => {
-                if let Ok(html) = render::section_revealing(
-                    &state, &page, &section, &draft, &notice, &error, &secret,
-                )
-                .await
-                {
-                    context["overrides"] = json!({section: html});
-                }
-                render::full(&page, context)
-            }
+            Ok(context) => render::full(&page, context),
             Err(error) => render::failure_page(&error),
         }
     };
