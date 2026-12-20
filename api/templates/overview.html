@@ -1,17 +1,34 @@
 <section id="section-overview-stats" class="ui-section" data-refresh-url="/ui/section/overview/stats?window={{ window }}" data-on-interval__duration.15s="!document.hidden &amp;&amp; @get(el.dataset.refreshUrl)">
 <nav class="tab-nav" aria-label="Statistics time window">{% for key,label in [('24h','24h'),('7d','7 days'),('all','All Retained History')] %}<a class="tab-pill {% if window == key %}active{% endif %}" href="/?window={{ key }}" {% if window == key %}aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}</nav>
 <div class="stat-grid">
-{% for label,count,kind in [('Total Queries',stats.total_queries,'total'),('Blocked Queries',stats.blocked_queries,'blocked'),('Allowed Queries',stats.total_queries - stats.blocked_queries,'allowed')] %}<article class="stat-card stat-card-{{ kind }}"><h2 class="card-title">{{ label }}</h2><strong class="stat-value">{{ count|number }}</strong></article>{% endfor %}
+{% set allowed_queries = (stats.total_queries - stats.blocked_queries) if stats.total_queries >= stats.blocked_queries else 0 %}
+{% for label,count,kind in [('Total Queries',stats.total_queries,'total'),('Blocked Queries',stats.blocked_queries,'blocked'),('Allowed Queries',allowed_queries,'allowed')] %}<article class="stat-card stat-card-{{ kind }}"><h2 class="card-title">{{ label }}</h2><strong class="stat-value">{{ count|number }}</strong></article>{% endfor %}
 <article class="stat-card stat-card-rate"><h2 class="card-title">Block Rate</h2><strong class="stat-value">{{ rate }}%</strong></article>
 </div>
 <div class="card chart-card">
   <div class="card-heading"><h2 class="card-title">Queries Over Time <span class="card-heading-detail">({{ window }}, UTC)</span></h2><div class="chart-legend" id="traffic-chart-legend"><span><i class="chart-swatch" aria-hidden="true"></i>Total queries</span><span><i class="chart-swatch chart-swatch-blocked" aria-hidden="true"></i>Blocked queries</span></div></div>
-  <svg class="ui-chart" viewBox="0 0 800 230" role="img" aria-label="Total and blocked queries over time" aria-describedby="traffic-chart-legend">
+  {% if timeline %}
+  {% set ns = namespace(max_total=0) %}
+  {% for point in timeline %}{% if point.total > ns.max_total %}{% set ns.max_total = point.total %}{% endif %}{% endfor %}
+  {% set chart_max = ns.max_total if ns.max_total > 0 else 1 %}
+  {% set chart_mid = chart_max // 2 %}
+  <svg class="ui-chart" viewBox="-24 0 824 236" role="img" aria-label="Total and blocked queries over time" aria-describedby="traffic-chart-legend">
+    <desc>Line chart showing {{ timeline|length }} time buckets in the {{ window }} window. Peak bucket: {{ chart_max|number }} total queries. Overall: {{ stats.total_queries|number }} total, {{ stats.blocked_queries|number }} blocked ({{ rate }}%).</desc>
     <g class="chart-grid"><path d="M40 20H780M40 65H780M40 110H780M40 155H780M40 200H780"/></g>
+    <g class="chart-axis-labels" aria-hidden="true">
+      <text class="chart-axis-label" x="32" y="24" text-anchor="end">{{ chart_max|number }}</text>
+      {% if chart_max >= 2 %}<text class="chart-axis-label" x="32" y="114" text-anchor="end">{{ chart_mid|number }}</text>{% endif %}
+      <text class="chart-axis-label" x="32" y="204" text-anchor="end">0</text>
+      <text class="chart-axis-label" x="40" y="224" text-anchor="start">{{ (timeline|first).label }}</text>
+      {% if timeline|length > 1 %}<text class="chart-axis-label" x="780" y="224" text-anchor="end">{{ (timeline|last).label }}</text>{% endif %}
+    </g>
     <polyline class="chart-total-line" points="{{ total_points }}" fill="none" stroke-width="2.5"/>
     <polyline class="chart-blocked-line" points="{{ blocked_points }}" fill="none" stroke-width="2"/>
-    {% for point in timeline %}<circle class="chart-total-dot" cx="{{ point.x }}" cy="{{ point.y }}" r="2"><title>{{ point.label }}: {{ point.total }} total / {{ point.blocked }} blocked</title></circle>{% endfor %}
+    {% for point in timeline %}<circle class="chart-total-dot" cx="{{ point.x }}" cy="{{ point.y }}" r="{{ 5 if timeline|length == 1 else 3 }}" aria-hidden="true"/><circle class="chart-hit-target" cx="{{ point.x }}" cy="{{ point.y }}" r="10"><title>{{ point.label }}: {{ point.total|number }} total / {{ point.blocked|number }} blocked</title></circle>{% endfor %}
   </svg>
+  {% else %}
+  <p class="rules-empty">No query data in this time window.</p>
+  {% endif %}
 </div>
 <div class="ui-card-grid overview-breakdown-grid">
 {% for title, bars,kind in [('Top Blocked Domains',domain_bars,'blocked'),('Top Active Clients',client_bars,'clients'),('Query Types',type_bars,'types'),('Upstream Resolvers',upstream_bars,'upstreams')] %}

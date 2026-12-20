@@ -1587,6 +1587,8 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--color-accent);
 .chart-total-line { stroke: var(--color-chart-total); }
 .chart-blocked-line { stroke: var(--color-chart-blocked); stroke-dasharray: 5 4; }
 .chart-total-dot { fill: var(--color-chart-total); }
+.chart-hit-target { fill: transparent; cursor: pointer; }
+.chart-axis-label { fill: var(--color-text-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .chart-legend { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; font-size: 11px; color: var(--color-text-subtle); }
 .chart-legend > span { display: inline-flex; align-items: center; gap: 7px; }
 .chart-swatch { display: inline-block; width: 17px; border-top: 2px solid var(--color-chart-total); }
