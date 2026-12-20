@@ -194,7 +194,16 @@ pub(super) async fn apply(
                 return Ok(result);
             }
             if matches!(intent, "pause" | "resume") {
+                if fields.get("scope") != "category" {
+                    return Err("Category pause scope is required".into());
+                }
                 pause(state, fields).await?;
+                result.notice = if intent == "pause" {
+                    "Category paused until its timer expires."
+                } else {
+                    "Category pause cleared; current settings apply."
+                }
+                .into();
                 return Ok(result);
             }
             edit_config(state, |config| {
@@ -208,7 +217,12 @@ pub(super) async fn apply(
                         config.blocklist_urls.push(url.into());
                     }
                     "delete" => {
-                        config.blocklist_urls.retain(|url| url != fields.get("url"));
+                        let target = fields.get("url");
+                        let before = config.blocklist_urls.len();
+                        config.blocklist_urls.retain(|url| url != target);
+                        if config.blocklist_urls.len() == before {
+                            return Err("Source URL not found".into());
+                        }
                     }
                     "toggle" => {
                         let category = config
@@ -233,7 +247,16 @@ pub(super) async fn apply(
         }
         ("services", "apps") => {
             if matches!(intent, "pause" | "resume") {
+                if fields.get("scope") != "service" {
+                    return Err("Service pause scope is required".into());
+                }
                 pause(state, fields).await?;
+                result.notice = if intent == "pause" {
+                    "Service paused until its timer expires."
+                } else {
+                    "Service pause cleared; current settings apply."
+                }
+                .into();
                 return Ok(result);
             }
             edit_config(state, |config| {
@@ -259,7 +282,12 @@ pub(super) async fn apply(
                         }
                     }
                     "delete" => {
+                        let before = config.custom_services.len();
                         config.custom_services.retain(|service| service.id != id);
+                        if config.custom_services.len() == before {
+                            return Err("Unknown custom service".into());
+                        }
+                        config.service_pauses.remove(id);
                     }
                     "add" => {
                         let name = fields.get("name").trim();
@@ -388,6 +416,7 @@ pub(super) async fn apply(
                 }
                 let observed = state.network_tracker.get_devices().await;
                 let identity = core_dns::config::normalize_device_identifier(identifier);
+                let normalized_ip = core_dns::config::normalize_device_identifier(ip);
                 let obsolete_ips: Vec<String> = observed
                     .iter()
                     .filter(|device| {
@@ -395,8 +424,10 @@ pub(super) async fn apply(
                             core_dns::config::normalize_device_identifier(value) == identity
                         })
                     })
-                    .map(|device| device.ip.to_string())
-                    .chain(std::iter::once(ip.to_string()))
+                    .map(|device| {
+                        core_dns::config::normalize_device_identifier(&device.ip.to_string())
+                    })
+                    .chain(std::iter::once(normalized_ip))
                     .collect();
                 edit_config(state, |config| {
                     config.device_pauses.retain(|existing, _| {
@@ -407,9 +438,10 @@ pub(super) async fn apply(
                         let key = core_dns::config::normalize_device_identifier(existing);
                         key != identity && !obsolete_ips.contains(&key)
                     });
-                    config
-                        .device_policy_ip_overrides
-                        .retain(|id, _| !obsolete_ips.contains(id));
+                    config.device_policy_ip_overrides.retain(|id, _| {
+                        let key = core_dns::config::normalize_device_identifier(id);
+                        key != identity && !obsolete_ips.contains(&key)
+                    });
                     config.device_policy_ip_overrides.remove(&identity);
                     if policy == "whitelist" && identity.parse::<IpAddr>().is_ok() {
                         config
@@ -635,17 +667,14 @@ pub(super) async fn apply(
                 return Ok(result);
             }
             // Configure the transport through the shared handler. The flag
-            // not exposed by this form is read fresh rather than defaulted.
-            let config = state.config.load();
-            let _ = update_doh_config(
-                State(state.clone()),
-                Json(DohConfigDto {
-                    encrypted_upstream_enabled: fields.checked("enabled"),
-                    encrypted_upstream_allow_plaintext_fallback: config
-                        .encrypted_upstream_allow_plaintext_fallback,
-                    encrypted_upstream_url: active,
-                    doh_upstreams: urls,
-                }),
+            // not exposed by this form is preserved atomically inside the
+            // config update closure.
+            let _ = update_doh_config_inner(
+                state,
+                fields.checked("enabled"),
+                None,
+                active,
+                urls,
             )
             .await
             .map_err(api_error)?;

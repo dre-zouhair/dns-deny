@@ -1593,10 +1593,27 @@ async fn update_doh_config(
     State(state): State<ApiState>,
     Json(payload): Json<DohConfigDto>,
 ) -> Result<Json<SuccessResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let replacement = if payload.encrypted_upstream_enabled {
-        let mut urls = Vec::with_capacity(1 + payload.doh_upstreams.len());
-        urls.push(payload.encrypted_upstream_url.clone());
-        urls.extend(payload.doh_upstreams.iter().cloned());
+    update_doh_config_inner(
+        &state,
+        payload.encrypted_upstream_enabled,
+        Some(payload.encrypted_upstream_allow_plaintext_fallback),
+        payload.encrypted_upstream_url,
+        payload.doh_upstreams,
+    )
+    .await
+}
+
+async fn update_doh_config_inner(
+    state: &ApiState,
+    encrypted_upstream_enabled: bool,
+    allow_plaintext_fallback: Option<bool>,
+    encrypted_upstream_url: String,
+    doh_upstreams: Vec<String>,
+) -> Result<Json<SuccessResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let replacement = if encrypted_upstream_enabled {
+        let mut urls = Vec::with_capacity(1 + doh_upstreams.len());
+        urls.push(encrypted_upstream_url.clone());
+        urls.extend(doh_upstreams.iter().cloned());
         Some(Arc::new(
             core_dns::doh::DohClient::with_upstreams(urls).map_err(|e| {
                 (
@@ -1611,8 +1628,7 @@ async fn update_doh_config(
         None
     };
 
-    let enabling = payload.encrypted_upstream_enabled;
-    let previous = if enabling {
+    let previous = if encrypted_upstream_enabled {
         // Publish the live client before flipping encrypted_upstream_enabled = true
         // so concurrent DNS queries never observe enabled=true with a None client.
         Some(state.doh_client.swap(replacement))
@@ -1623,11 +1639,12 @@ async fn update_doh_config(
     if let Err(e) = state
         .config
         .update("api:doh", |config| {
-            config.encrypted_upstream_enabled = payload.encrypted_upstream_enabled;
-            config.encrypted_upstream_allow_plaintext_fallback =
-                payload.encrypted_upstream_allow_plaintext_fallback;
-            config.encrypted_upstream_url = payload.encrypted_upstream_url;
-            config.doh_upstreams = payload.doh_upstreams;
+            config.encrypted_upstream_enabled = encrypted_upstream_enabled;
+            if let Some(allow_fallback) = allow_plaintext_fallback {
+                config.encrypted_upstream_allow_plaintext_fallback = allow_fallback;
+            }
+            config.encrypted_upstream_url = encrypted_upstream_url;
+            config.doh_upstreams = doh_upstreams;
             Ok::<(), String>(())
         })
         .await
@@ -1651,7 +1668,7 @@ async fn update_doh_config(
         });
     }
 
-    if !enabling {
+    if !encrypted_upstream_enabled {
         state.doh_client.store(None);
     }
 
