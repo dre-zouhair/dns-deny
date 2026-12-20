@@ -7,15 +7,16 @@ pub enum BlocklistFormat {
     RegexList,
 }
 
+const SNIFF_PREFIX_BYTES: usize = 64 * 1024;
+
 pub fn sniff_format(bytes: &[u8]) -> BlocklistFormat {
     if bytes.starts_with(b"SQLite format 3\0") {
         return BlocklistFormat::GravityDb;
     }
 
-    let text = match std::str::from_utf8(bytes) {
-        Ok(t) => t,
-        Err(_) => return BlocklistFormat::PlainList,
-    };
+    let prefix = &bytes[..bytes.len().min(SNIFF_PREFIX_BYTES)];
+    let text = String::from_utf8_lossy(prefix);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
 
     let non_comment_lines: Vec<&str> = text
         .lines()
@@ -129,5 +130,18 @@ mod tests {
             sniff_format(with_header.as_bytes()),
             BlocklistFormat::AdblockSyntax
         );
+    }
+
+    #[test]
+    fn test_invalid_utf8_byte_and_bom_do_not_break_sniffing() {
+        let mut bytes = b"\xef\xbb\xbf||a1.example.com^\n||a2.example.com^\n".to_vec();
+        bytes.push(0xff);
+        bytes.extend_from_slice(b"\n||a3.example.com^\n");
+        assert_eq!(sniff_format(&bytes), BlocklistFormat::AdblockSyntax);
+
+        let mut hosts = b"\xef\xbb\xbf0.0.0.0 bad.example.com\n0.0.0.0 bad2.example.com\n".to_vec();
+        hosts.resize(SNIFF_PREFIX_BYTES + 16, b' ');
+        hosts.push(0xff);
+        assert_eq!(sniff_format(&hosts), BlocklistFormat::HostsFile);
     }
 }

@@ -101,6 +101,7 @@ fn ingest_bytes(
         return parsers::gravity_db::parse_limited(temporary.path(), MAX_SOURCE_RULES);
     }
     let contents = String::from_utf8_lossy(bytes);
+    let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
     if contents
         .lines()
         .any(|line| line.len() > MAX_RULE_LINE_BYTES)
@@ -109,16 +110,16 @@ fn ingest_bytes(
     }
     match format {
         BlocklistFormat::PlainList => {
-            parsers::plain::parse_limited(&contents, RuleAction::Deny, MAX_SOURCE_RULES)
+            parsers::plain::parse_limited(contents, RuleAction::Deny, MAX_SOURCE_RULES)
         }
         BlocklistFormat::HostsFile => {
-            parsers::hosts::parse_limited(&contents, RuleAction::Deny, MAX_SOURCE_RULES)
+            parsers::hosts::parse_limited(contents, RuleAction::Deny, MAX_SOURCE_RULES)
         }
         BlocklistFormat::AdblockSyntax => {
-            parsers::adblock::parse_limited(&contents, MAX_SOURCE_RULES)
+            parsers::adblock::parse_limited(contents, MAX_SOURCE_RULES)
         }
         BlocklistFormat::RegexList => {
-            parsers::regex_list::parse_limited(&contents, RuleAction::Deny, MAX_SOURCE_RULES)
+            parsers::regex_list::parse_limited(contents, RuleAction::Deny, MAX_SOURCE_RULES)
         }
         BlocklistFormat::GravityDb => unreachable!(),
     }
@@ -139,6 +140,25 @@ mod tests {
         let patterns: Vec<&str> = rules.iter().map(|r| r.pattern.as_str()).collect();
         assert!(patterns.contains(&"a.example.com"));
         assert!(patterns.contains(&"b.example.com"));
+    }
+
+    #[test]
+    fn test_ingest_source_strips_utf8_bom() {
+        let rules = ingest_source(
+            BlocklistFormat::AdblockSyntax,
+            SourceData::Bytes("\u{feff}||bom.example.com^\n".as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].pattern, "bom.example.com");
+
+        let plain = ingest_source(
+            BlocklistFormat::PlainList,
+            SourceData::Bytes("\u{feff}bom-plain.example.com\n".as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].pattern, "bom-plain.example.com");
     }
 
     #[test]

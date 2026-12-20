@@ -9,6 +9,7 @@ pub fn parse_limited(
     default_action: RuleAction,
     max_rules: usize,
 ) -> Result<Vec<FilterRule>, crate::IngestError> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut rules = Vec::new();
     for line in content.lines() {
         let line = line.trim();
