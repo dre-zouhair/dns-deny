@@ -16,7 +16,82 @@ function syncThemeControls() {
 }
 document.addEventListener('DOMContentLoaded', syncThemeControls);
 
+const copyFeedbackState = new WeakMap();
+const failedFetchElements = new WeakSet();
+
+function isBackgroundPoll(el) {
+  if (!(el instanceof Element)) return false;
+  for (const attr of el.attributes) {
+    if (attr.name === 'data-on-interval' || attr.name.startsWith('data-on-interval__')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function copyText(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_) {}
+  }
+  const previousFocus = document.activeElement;
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.setAttribute('aria-hidden', 'true');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '-9999px';
+  textarea.style.left = '-9999px';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  let ok = false;
+  try {
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, textarea.value.length);
+    ok = document.execCommand('copy');
+  } catch (_) {
+    ok = false;
+  } finally {
+    textarea.remove();
+    if (previousFocus instanceof HTMLElement && previousFocus.isConnected) {
+      previousFocus.focus({ preventScroll: true });
+    }
+  }
+  return ok;
+}
+
+function showCopyFeedback(button, ok) {
+  let state = copyFeedbackState.get(button);
+  if (!state) {
+    state = {
+      title: button.title,
+      hadTitle: button.hasAttribute('title'),
+      text: button.textContent,
+      timer: null,
+    };
+    copyFeedbackState.set(button, state);
+  }
+  if (state.timer !== null) clearTimeout(state.timer);
+  button.title = ok ? 'Copied' : 'Copy unavailable — select the text to copy';
+  if (ok) {
+    button.dataset.copied = 'true';
+    if (button.childElementCount === 0) button.textContent = 'Copied';
+  }
+  state.timer = setTimeout(() => {
+    if (state.hadTitle) button.title = state.title;
+    else button.removeAttribute('title');
+    delete button.dataset.copied;
+    if (button.childElementCount === 0) button.textContent = state.text;
+    state.timer = null;
+    copyFeedbackState.delete(button);
+  }, 1500);
+}
+
 document.addEventListener('click', async event => {
+  if (!(event.target instanceof Element)) return;
   const button = event.target.closest('[data-theme-toggle], [data-copy], [data-add-domain]');
   if (!button) return;
   if (button.hasAttribute('data-theme-toggle')) {
@@ -27,22 +102,48 @@ document.addEventListener('click', async event => {
   } else if (button.hasAttribute('data-add-domain')) {
     const field = document.querySelector('#custom-app-form [name="wildcards"]');
     if (field) {
-      const values = field.value.split(',').map(value => value.trim()).filter(Boolean);
-      if (!values.includes(button.dataset.addDomain)) field.value = [...values, button.dataset.addDomain].join(', ');
+      const domain = (button.dataset.addDomain || '').trim();
+      if (domain) {
+        const values = field.value.split(',').map(value => value.trim()).filter(Boolean);
+        if (!values.some(value => value.toLowerCase() === domain.toLowerCase())) {
+          field.value = [...values, domain].join(', ');
+        }
+      }
       field.focus();
     }
   } else {
-    try {
-      await navigator.clipboard.writeText(button.dataset.copy);
-      button.title = 'Copied';
-    } catch (_) { button.title = 'Copy unavailable — select the text to copy'; }
+    const ok = await copyText(button.dataset.copy ?? '');
+    showCopyFeedback(button, ok);
   }
 });
+
 document.addEventListener('datastar-fetch', event => {
-  if (!['error', 'retries-failed'].includes(event.detail?.type)) return;
+  const type = event.detail?.type;
+  const el = event.detail?.el instanceof Element
+    ? event.detail.el
+    : (event.target instanceof Element ? event.target : null);
+  if (isBackgroundPoll(el)) return;
   const message = document.getElementById('ui-error');
-  if (message) {
-    message.hidden = false;
-    message.textContent = 'The request could not be completed. Your unsaved form input is still here. Retry the action or reload the page.';
+  if (type === 'started') {
+    if (el) failedFetchElements.delete(el);
+    if (message) {
+      message.hidden = true;
+      message.textContent = '';
+    }
+  } else if (type === 'error' || type === 'retries-failed') {
+    if (el) failedFetchElements.add(el);
+    if (message) {
+      message.hidden = false;
+      message.textContent = 'The request could not be completed. Your unsaved form input is still here. Retry the action or reload the page.';
+    }
+  } else if (type === 'finished') {
+    if (el && failedFetchElements.has(el)) {
+      failedFetchElements.delete(el);
+      return;
+    }
+    if (message) {
+      message.hidden = true;
+      message.textContent = '';
+    }
   }
 });
