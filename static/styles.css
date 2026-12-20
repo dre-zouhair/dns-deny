@@ -149,46 +149,48 @@ html, body {
   transition: grid-template-columns 250ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-.app-shell.sidebar-collapsed {
-  --sidebar-width: 68px;
-}
+@media (min-width: 1025px) {
+  .app-shell.sidebar-collapsed {
+    --sidebar-width: 68px;
+  }
 
-.app-shell.sidebar-collapsed .sidebar-brand > span:not(.sidebar-brand-icon),
-.app-shell.sidebar-collapsed .sidebar-link span,
-.app-shell.sidebar-collapsed .sidebar-footer button span,
-.app-shell.sidebar-collapsed #logout-btn span {
-  display: none !important;
-}
+  .app-shell.sidebar-collapsed .sidebar-brand > span:not(.sidebar-brand-icon),
+  .app-shell.sidebar-collapsed .sidebar-link span,
+  .app-shell.sidebar-collapsed .sidebar-footer button span,
+  .app-shell.sidebar-collapsed #logout-btn span {
+    display: none !important;
+  }
 
-.app-shell.sidebar-collapsed .sidebar {
-  padding: 20px 8px;
-}
+  .app-shell.sidebar-collapsed .sidebar {
+    padding: 20px 8px;
+  }
 
-/* The collapse button stays visible while collapsed -- it is the only
-   affordance that reliably expands the rail again (clicking a nav icon
-   navigates instead). Stacked under the brand mark so both fit in 68px. */
-.app-shell.sidebar-collapsed .sidebar-header {
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 4px 0 12px;
-}
+  /* The collapse button stays visible while collapsed -- it is the only
+     affordance that reliably expands the rail again (clicking a nav icon
+     navigates instead). Stacked under the brand mark so both fit in 68px. */
+  .app-shell.sidebar-collapsed .sidebar-header {
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 4px 0 12px;
+  }
 
-.app-shell.sidebar-collapsed .sidebar-header button svg {
-  transform: rotate(180deg);
-}
+  .app-shell.sidebar-collapsed .sidebar-header button svg {
+    transform: rotate(180deg);
+  }
 
-.app-shell.sidebar-collapsed .sidebar-link {
-  justify-content: center;
-  padding: 10px 0;
-}
+  .app-shell.sidebar-collapsed .sidebar-link {
+    justify-content: center;
+    padding: 10px 0;
+  }
 
-.app-shell.sidebar-collapsed .sidebar-footer button,
-.app-shell.sidebar-collapsed .sidebar-footer #logout-btn {
-  justify-content: center !important;
-  padding: 9px 0 !important;
-  width: 100%;
+  .app-shell.sidebar-collapsed .sidebar-footer button,
+  .app-shell.sidebar-collapsed .sidebar-footer #logout-btn {
+    justify-content: center !important;
+    padding: 9px 0 !important;
+    width: 100%;
+  }
 }
 
 #logout-btn {
@@ -644,17 +646,17 @@ textarea.input {
   box-shadow: none;
 }
 
-.app-shell.sidebar-collapsed .sidebar-protection-card .status-text-wrap,
-.app-shell.sidebar-collapsed .sidebar-protection-card svg {
-  display: none !important;
-}
-
-.app-shell.sidebar-collapsed .sidebar-protection-card {
-  justify-content: center !important;
-  padding: 10px 0;
-}
-
 @media (min-width: 1025px) {
+  .app-shell.sidebar-collapsed .sidebar-protection-card .status-text-wrap,
+  .app-shell.sidebar-collapsed .sidebar-protection-card svg {
+    display: none !important;
+  }
+
+  .app-shell.sidebar-collapsed .sidebar-protection-card {
+    justify-content: center !important;
+    padding: 10px 0;
+  }
+
   .app-shell.sidebar-collapsed .sidebar {
     overflow: visible;
   }
@@ -1043,13 +1045,15 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--color-accent);
 .ui-section label:has(> input[type="checkbox"]) { display: inline-flex; align-items: center; gap: 8px; }
 .sidebar-protection-card .sidebar-status-dot { flex-shrink: 0; }
 
-.app-shell.sidebar-collapsed .sidebar-footer {
-  padding-top: 10px;
-}
-.app-shell.sidebar-collapsed .sidebar-footer .btn {
-  justify-content: center !important;
-  padding: 9px 0 !important;
-  width: 100%;
+@media (min-width: 1025px) {
+  .app-shell.sidebar-collapsed .sidebar-footer {
+    padding-top: 10px;
+  }
+  .app-shell.sidebar-collapsed .sidebar-footer .btn {
+    justify-content: center !important;
+    padding: 9px 0 !important;
+    width: 100%;
+  }
 }
 
 .sidebar { color: var(--color-text); gap: 20px; }
@@ -1070,9 +1074,11 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--color-accent);
 .sidebar-footer .btn { min-height: 39px; }
 .sidebar .ui-protection label { display: grid; gap: 7px; font-size: 12px; color: var(--color-text-subtle); }
 .app-shell { height: 100vh; height: 100dvh; }
-.app-shell.sidebar-collapsed .sidebar-brand-icon { display: flex !important; }
-.app-shell.sidebar-collapsed .sidebar-header { padding-bottom: 14px; }
-.app-shell.sidebar-collapsed .sidebar-protection-card { min-height: 36px; }
+@media (min-width: 1025px) {
+  .app-shell.sidebar-collapsed .sidebar-brand-icon { display: flex !important; }
+  .app-shell.sidebar-collapsed .sidebar-header { padding-bottom: 14px; }
+  .app-shell.sidebar-collapsed .sidebar-protection-card { min-height: 36px; }
+}
 .skip-link { position: fixed; z-index: 100; top: -100px; left: 16px; padding: 10px 16px; border-radius: 6px; background: var(--color-accent); color: var(--color-on-accent); }
 .skip-link:focus { top: 12px; }
 .page-header { margin-bottom: 0; padding-bottom: 20px; border-bottom: 1px solid var(--color-border); }
