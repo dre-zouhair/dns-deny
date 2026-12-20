@@ -471,6 +471,13 @@ struct ResolvedUpstream {
     discovery: DiscoveryVerdict,
 }
 
+struct ResolvedTarget {
+    response_code: ResponseCode,
+    answers: Vec<Record>,
+    authorities: Vec<Record>,
+    pending_cache: Option<Arc<ResolvedUpstream>>,
+}
+
 /// Shares a resolution result and resolver label among coalesced requests.
 /// String errors avoid requiring the upstream error type to implement Clone.
 type UpstreamResult = Result<Arc<ResolvedUpstream>, String>;
@@ -1103,6 +1110,24 @@ impl DnsHandler {
         }
     }
 
+    async fn publish_resolved(&self, key: &CacheKey, resolved: &ResolvedUpstream) {
+        let cached_response = &resolved.answer;
+        if CachedResponse::is_cacheable(cached_response.response_code)
+            && cached_response.original_ttl > 0
+            && resolved.discovery != DiscoveryVerdict::Sinkhole
+        {
+            resolved
+                .cache_published
+                .get_or_init(|| async {
+                    self.l2_cache
+                        .insert(key.clone(), cached_response.clone())
+                        .await;
+                    self.l1_cache.insert(key.clone(), cached_response.clone());
+                })
+                .await;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn resolve_target_cached(
         &self,
@@ -1115,17 +1140,27 @@ impl DnsHandler {
         encrypted_upstream_allow_plaintext_fallback: bool,
         auto_block_upstream_sinkholes: bool,
         negative_ttl_fallback: u32,
-    ) -> Result<(ResponseCode, Vec<Record>, Vec<Record>), String> {
+    ) -> Result<ResolvedTarget, String> {
         if let Some(cached) = self.l1_cache.get(key) {
             if let Some(sections) = cached.sections_at(Instant::now()) {
-                return Ok((cached.response_code, sections.0.clone(), sections.1.clone()));
+                return Ok(ResolvedTarget {
+                    response_code: cached.response_code,
+                    answers: sections.0.clone(),
+                    authorities: sections.1.clone(),
+                    pending_cache: None,
+                });
             }
             self.l1_cache.remove(key);
         }
         if let Some(cached) = self.l2_cache.get(key).await {
             if let Some(sections) = cached.sections_at(Instant::now()) {
                 self.l1_cache.insert(key.clone(), cached.clone());
-                return Ok((cached.response_code, sections.0.clone(), sections.1.clone()));
+                return Ok(ResolvedTarget {
+                    response_code: cached.response_code,
+                    answers: sections.0.clone(),
+                    authorities: sections.1.clone(),
+                    pending_cache: None,
+                });
             }
             self.l2_cache.remove(key).await;
         }
@@ -1146,28 +1181,20 @@ impl DnsHandler {
             .await?;
         let cached_response = &resolved.answer;
         let response_code = cached_response.response_code;
-        if CachedResponse::is_cacheable(response_code)
-            && cached_response.original_ttl > 0
-            && resolved.discovery != DiscoveryVerdict::Sinkhole
-        {
-            resolved
-                .cache_published
-                .get_or_init(|| async {
-                    self.l2_cache
-                        .insert(key.clone(), cached_response.clone())
-                        .await;
-                    self.l1_cache.insert(key.clone(), cached_response.clone());
-                })
-                .await;
-        }
         if let Some(sections) = cached_response.sections_at(Instant::now()) {
-            Ok((response_code, sections.0.clone(), sections.1.clone()))
-        } else if cached_response.original_ttl == 0 {
-            Ok((
+            Ok(ResolvedTarget {
                 response_code,
-                cached_response.answers().to_vec(),
-                cached_response.authorities().to_vec(),
-            ))
+                answers: sections.0.clone(),
+                authorities: sections.1.clone(),
+                pending_cache: Some(resolved),
+            })
+        } else if cached_response.original_ttl == 0 {
+            Ok(ResolvedTarget {
+                response_code,
+                answers: cached_response.answers().to_vec(),
+                authorities: cached_response.authorities().to_vec(),
+                pending_cache: None,
+            })
         } else {
             Err("expired upstream answer".to_string())
         }
@@ -1714,6 +1741,7 @@ impl RequestHandler for DnsHandler {
             )];
             let mut safesearch_rcode = ResponseCode::NoError;
             let mut safesearch_authorities = Vec::new();
+            let mut target_pending: Option<(CacheKey, Arc<ResolvedUpstream>)> = None;
             if query_type != RecordType::CNAME {
                 let target_lower = hickory_proto::rr::LowerName::from(safe_target.clone());
                 let target_key = CacheKey {
@@ -1736,10 +1764,11 @@ impl RequestHandler for DnsHandler {
                     )
                     .await
                 {
-                    Ok((code, target_answers, target_authorities)) => {
-                        safesearch_rcode = code;
-                        safesearch_authorities = target_authorities;
-                        records.extend(target_answers);
+                    Ok(resolved_target) => {
+                        safesearch_rcode = resolved_target.response_code;
+                        safesearch_authorities = resolved_target.authorities;
+                        records.extend(resolved_target.answers);
+                        target_pending = resolved_target.pending_cache.map(|r| (target_key, r));
                     }
                     Err(e) => {
                         debug!(
@@ -1763,6 +1792,9 @@ impl RequestHandler for DnsHandler {
                         "SafeSearch Policy",
                     )
                     .await;
+            }
+            if let Some((target_key, resolved)) = target_pending {
+                self.publish_resolved(&target_key, &resolved).await;
             }
             let metadata = Self::response_metadata(request, safesearch_rcode, false);
             self.log_query(
@@ -1876,6 +1908,7 @@ impl RequestHandler for DnsHandler {
                 break;
             }
 
+            let mut target_pending: Option<(CacheKey, Arc<ResolvedUpstream>)> = None;
             if let Some(target) = external_target {
                 if !bypass_detection
                     && let Err(code) = self.checked_discovery(&target, cfg, local_dns).await
@@ -1912,10 +1945,11 @@ impl RequestHandler for DnsHandler {
                     )
                     .await
                 {
-                    Ok((code, target_answers, target_authorities)) => {
-                        local_response_code = code;
-                        local_authorities = target_authorities;
-                        local_answers.extend(target_answers);
+                    Ok(resolved_target) => {
+                        local_response_code = resolved_target.response_code;
+                        local_authorities = resolved_target.authorities;
+                        local_answers.extend(resolved_target.answers);
+                        target_pending = resolved_target.pending_cache.map(|r| (target_key, r));
                     }
                     Err(e) => {
                         debug!(
@@ -1942,6 +1976,9 @@ impl RequestHandler for DnsHandler {
                         "Local DNS Policy",
                     )
                     .await;
+            }
+            if let Some((target_key, resolved)) = target_pending {
+                self.publish_resolved(&target_key, &resolved).await;
             }
             debug!("Resolved custom local DNS record for {}", key.name);
             let metadata = Self::response_metadata(request, local_response_code, false);
@@ -2146,20 +2183,7 @@ impl RequestHandler for DnsHandler {
                 // Only successful positive/negative non-sinkhole responses are cacheable.
                 // Transport failures, SERVFAIL, and sinkholes (e.g. from bypassed leaders)
                 // must remain transient so they never poison L1/L2 caches.
-                if CachedResponse::is_cacheable(response_code)
-                    && cached_response.original_ttl > 0
-                    && discovery != DiscoveryVerdict::Sinkhole
-                {
-                    resolved
-                        .cache_published
-                        .get_or_init(|| async {
-                            self.l2_cache
-                                .insert(key.clone(), cached_response.clone())
-                                .await;
-                            self.l1_cache.insert(key.clone(), cached_response.clone());
-                        })
-                        .await;
-                }
+                self.publish_resolved(&key, &resolved).await;
 
                 let info = if let Some(sections) = cached_response.sections_at(Instant::now()) {
                     self.send_cached_response(request, response_handle, cached_response, sections)

@@ -39,6 +39,8 @@ fn test_resolver(mock: &DnsMock) -> TokioResolver {
 struct Harness {
     config: Arc<ConfigHandle>,
     updater: Arc<BlocklistUpdater>,
+    l1_cache: Arc<L1Cache>,
+    l2_cache: L2Cache,
     address: std::net::SocketAddr,
     task: tokio::task::JoinHandle<()>,
     _dir: tempfile::TempDir,
@@ -77,12 +79,14 @@ impl Harness {
             dir.path().to_path_buf(),
         ));
         let resolver = test_resolver(mock);
+        let l1_cache = Arc::new(L1Cache::new(100));
+        let l2_cache = L2Cache::new(1024 * 1024);
         let handler = DnsHandler::new(
             resolver,
             None,
             discovery.map(test_resolver),
-            Arc::new(L1Cache::new(100)),
-            L2Cache::new(1024 * 1024),
+            l1_cache.clone(),
+            l2_cache.clone(),
             engine,
             updater.clone(),
             config.clone(),
@@ -100,6 +104,8 @@ impl Harness {
         Self {
             config,
             updater,
+            l1_cache,
+            l2_cache,
             address,
             task,
             _dir: dir,
@@ -621,4 +627,94 @@ async fn rejects_non_query_opcodes_and_meta_qtypes() {
         assert_eq!(resp.metadata.response_code, expected, "qtype={qtype:?}");
         assert_eq!(mock.request_count("meta.example.", qtype).await, 0);
     }
+}
+
+#[tokio::test]
+async fn chased_targets_are_not_cached_before_inspection_rejects_them() {
+    use core_dns::cache::CacheKey;
+    use hickory_proto::rr::DNSClass;
+
+    let mock = DnsMock::start().await.unwrap();
+    mock.set_fixture(
+        "evil-target.example.",
+        RecordType::A,
+        Fixture::PositiveA {
+            address: A::new(192, 0, 2, 99),
+            ttl: 300,
+        },
+    )
+    .await;
+    mock.set_fixture(
+        "forcesafesearch.google.com.",
+        RecordType::A,
+        Fixture::SinkholeA,
+    )
+    .await;
+    mock.set_fixture(
+        "clean-target.example.",
+        RecordType::A,
+        Fixture::PositiveA {
+            address: A::new(198, 51, 100, 10),
+            ttl: 300,
+        },
+    )
+    .await;
+
+    let harness = Harness::start(&mock, |config| {
+        config.smart_ip_blocking = true;
+        config.auto_block_upstream_sinkholes = true;
+        config.enforce_safesearch = true;
+        config.local_dns_records.push(LocalDnsRecord {
+            name: "bad-alias.example".into(),
+            record_type: "CNAME".into(),
+            value: "evil-target.example".into(),
+        });
+        config.local_dns_records.push(LocalDnsRecord {
+            name: "good-alias.example".into(),
+            record_type: "CNAME".into(),
+            value: "clean-target.example".into(),
+        });
+    })
+    .await;
+    harness
+        .updater
+        .add_malicious_ips(vec!["192.0.2.99".parse().unwrap()])
+        .await
+        .unwrap();
+
+    // 1. Local CNAME chasing a target that resolves to a malicious IP is rejected and not cached.
+    let bad_resp = harness.query("bad-alias.example.").await;
+    assert_eq!(bad_resp.metadata.response_code, ResponseCode::NXDomain);
+    let evil_key = CacheKey {
+        name: Name::from_ascii("evil-target.example.").unwrap(),
+        qtype: RecordType::A,
+        qclass: DNSClass::IN,
+        dnssec_ok: false,
+    };
+    assert!(harness.l1_cache.get(&evil_key).is_none());
+    assert!(harness.l2_cache.get(&evil_key).await.is_none());
+
+    // 2. SafeSearch chasing a target that resolves to a sinkhole IP is rejected and not cached.
+    let ss_resp = harness.query("www.google.com.").await;
+    assert_eq!(ss_resp.metadata.response_code, ResponseCode::NXDomain);
+    let ss_key = CacheKey {
+        name: Name::from_ascii("forcesafesearch.google.com.").unwrap(),
+        qtype: RecordType::A,
+        qclass: DNSClass::IN,
+        dnssec_ok: false,
+    };
+    assert!(harness.l1_cache.get(&ss_key).is_none());
+    assert!(harness.l2_cache.get(&ss_key).await.is_none());
+
+    // 3. Clean chased target passes inspection and IS cached in both L1 and L2.
+    let good_resp = harness.query("good-alias.example.").await;
+    assert_eq!(good_resp.metadata.response_code, ResponseCode::NoError);
+    let clean_key = CacheKey {
+        name: Name::from_ascii("clean-target.example.").unwrap(),
+        qtype: RecordType::A,
+        qclass: DNSClass::IN,
+        dnssec_ok: false,
+    };
+    assert!(harness.l1_cache.get(&clean_key).is_some());
+    assert!(harness.l2_cache.get(&clean_key).await.is_some());
 }
