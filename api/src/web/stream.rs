@@ -42,6 +42,15 @@ fn params(fields: &Fields) -> String {
     .unwrap_or_default()
 }
 
+fn stream_key(url: &str) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in url.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 pub(super) async fn history(
     state: &ApiState,
     fields: &Fields,
@@ -52,20 +61,34 @@ pub(super) async fn history(
     } else {
         "live"
     };
+    let query_params = params(fields);
+    let stream_url = format!("/ui/queries/stream?{query_params}");
     context["mode"] = json!(mode);
     context["logging_enabled"] = json!(state.logger.is_some());
-    context["params"] = json!(params(fields));
-    context["stream_url"] = json!(format!("/ui/queries/stream?{}", params(fields)));
+    context["params"] = json!(query_params);
+    context["stream_key"] = json!(stream_key(&stream_url));
+    context["stream_url"] = json!(stream_url);
     let config = state.config.load();
+    let client_filter = fields.get("client").trim();
     let devices = state.network_tracker.get_devices().await;
-    let clients: Vec<Value> = devices
+    let mut has_selected_client = false;
+    let mut clients: Vec<Value> = devices
         .into_iter()
         .map(|device| {
             let ip = device.ip.to_string();
             let name = alias_for(&config, &ip, device.mac.as_deref());
-            json!({"ip": ip, "name": name})
+            let selected = !client_filter.is_empty()
+                && core_dns::config::device_identifiers_match(&ip, client_filter);
+            if selected {
+                has_selected_client = true;
+            }
+            json!({"ip": ip, "name": name, "selected": selected})
         })
         .collect();
+    if !client_filter.is_empty() && !has_selected_client {
+        let name = alias_for(&config, client_filter, None);
+        clients.push(json!({"ip": client_filter, "name": name, "selected": true}));
+    }
     context["clients"] = json!(clients);
     context["page_number"] = json!(
         fields
@@ -324,5 +347,14 @@ mod tests {
         assert!(html.contains(r#"class="rules-error""#));
         assert!(html.contains(r#"role="alert""#));
         assert!(html.contains("/login.html?next="));
+    }
+
+    #[test]
+    fn stream_key_changes_with_filter_url() {
+        let a = stream_key("/ui/queries/stream?q=&verdict=&client=");
+        let b = stream_key("/ui/queries/stream?q=example.com&verdict=&client=");
+        assert_eq!(a.len(), 16);
+        assert_ne!(a, b);
+        assert_eq!(a, stream_key("/ui/queries/stream?q=&verdict=&client="));
     }
 }
