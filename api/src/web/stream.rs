@@ -2,6 +2,8 @@ use super::*;
 use filter::FilterVerdict;
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::net::IpAddr;
+use tokio::time::MissedTickBehavior;
 
 fn filters(fields: &Fields) -> LogQueryRequest {
     LogQueryRequest {
@@ -59,7 +61,7 @@ pub(super) async fn history(
         .into_iter()
         .map(|device| {
             let ip = device.ip.to_string();
-            let name = alias_for(&config, &ip);
+            let name = alias_for(&config, &ip, device.mac.as_deref());
             json!({"ip": ip, "name": name})
         })
         .collect();
@@ -79,7 +81,12 @@ pub(super) async fn history(
                 context["count"] = json!(data.logs.len());
                 let mut rows = String::new();
                 for entry in data.logs {
-                    rows.push_str(&row(&config, &entry)?);
+                    let mac = entry
+                        .client_ip
+                        .parse::<IpAddr>()
+                        .ok()
+                        .and_then(|ip| state.network_tracker.find_mac(&ip));
+                    rows.push_str(&row(&config, &entry, mac.as_deref())?);
                 }
                 context["rows"] = json!(rows);
             }
@@ -89,16 +96,21 @@ pub(super) async fn history(
     Ok(())
 }
 
-fn alias_for(config: &Config, ip: &str) -> String {
+fn alias_for(config: &Config, ip: &str, mac: Option<&str>) -> String {
     config
         .client_aliases
         .iter()
-        .find(|alias| alias.identifier == ip)
+        .find(|alias| {
+            core_dns::config::device_identifiers_match(&alias.identifier, ip)
+                || mac.is_some_and(|mac| {
+                    core_dns::config::device_identifiers_match(&alias.identifier, mac)
+                })
+        })
         .map(|alias| alias.name.clone())
         .unwrap_or_default()
 }
 
-fn row(config: &Config, entry: &HistoricalLogEntry) -> WebResult<String> {
+fn row(config: &Config, entry: &HistoricalLogEntry, mac: Option<&str>) -> WebResult<String> {
     let timestamp = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(entry.timestamp)
         .map(|time| time.format("%H:%M:%S").to_string())
         .unwrap_or_default();
@@ -109,19 +121,28 @@ fn row(config: &Config, entry: &HistoricalLogEntry) -> WebResult<String> {
     };
     render::template(
         "row.html",
-        json!({"entry": entry, "time": timestamp, "duration": duration, "alias": alias_for(config, &entry.client_ip)}),
+        json!({"entry": entry, "time": timestamp, "duration": duration, "alias": alias_for(config, &entry.client_ip, mac)}),
     )
 }
 
-fn patch(selector: &str, mode: &str, html: &str) -> Event {
+fn patch_data(selector: &str, mode: &str, html: &str) -> String {
     let elements = html
-        .lines()
+        .split(['\n', '\r'])
+        .filter(|line| !line.is_empty())
         .map(|line| format!("elements {line}"))
         .collect::<Vec<_>>()
         .join("\n");
+    if elements.is_empty() {
+        format!("selector {selector}\nmode {mode}")
+    } else {
+        format!("selector {selector}\nmode {mode}\n{elements}")
+    }
+}
+
+fn patch(selector: &str, mode: &str, html: &str) -> Event {
     Event::default()
         .event("datastar-patch-elements")
-        .data(format!("selector {selector}\nmode {mode}\n{elements}"))
+        .data(patch_data(selector, mode, html))
 }
 fn signals(value: Value) -> Event {
     Event::default()
@@ -149,15 +170,25 @@ pub(super) async fn queries(
     let fields = Fields(fields);
     let query = fields.get("q").to_lowercase();
     let verdict = fields.get("verdict").to_owned();
-    let client = fields.get("client").to_owned();
+    let client = fields.get("client").trim().to_owned();
+    let client_ip_filter: Option<IpAddr> = client.parse().ok();
     let token = cookie_session(&headers).unwrap_or_default().to_owned();
     let mut receiver = logger.subscribe();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(4);
     tokio::spawn(async move {
+        const VERIFY_INTERVAL: Duration = Duration::from_secs(2);
         let mut tick = tokio::time::interval(Duration::from_millis(50));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut pending = VecDeque::with_capacity(500);
         let mut sequence = 0u64;
+        let mut sent_rows = 0usize;
         let mut warning = false;
+        if !state.sessions.verify(&token) {
+            let event = patch("#ui-error", "outer", "<p id=\"ui-error\" data-init=\"window.location.replace('/login.html')\">Your session expired. Sign in again.</p>");
+            let _ = tx.send(Ok(event)).await;
+            return;
+        }
+        let mut last_verify = std::time::Instant::now();
         if tx
             .send(Ok(signals(
                 json!({"stream_status": "connected (live)", "stream_tick": 0}),
@@ -172,7 +203,9 @@ pub(super) async fn queries(
                 _ = tx.closed() => break,
                 received = receiver.recv() => match received {
                     Ok(entry) => {
-                        if entry.name.to_lowercase().contains(&query) && verdict_matches(&verdict, &entry.verdict) && (client.is_empty() || client == entry.client_ip.to_string()) {
+                        let client_matches = client.is_empty()
+                            || client_ip_filter.is_some_and(|ip| ip == entry.client_ip);
+                        if entry.name.to_lowercase().contains(&query) && verdict_matches(&verdict, &entry.verdict) && client_matches {
                             if pending.len() == 500 { pending.pop_front(); warning = true; }
                             pending.push_back(entry);
                         }
@@ -181,10 +214,13 @@ pub(super) async fn queries(
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },
                 _ = tick.tick() => {
-                    if !state.sessions.verify(&token) {
-                        let event = patch("#ui-error", "outer", "<p id=\"ui-error\" data-init=\"window.location.replace('/login.html')\">Your session expired. Sign in again.</p>");
-                        let _ = tx.send(Ok(event)).await;
-                        break;
+                    if !pending.is_empty() || last_verify.elapsed() >= VERIFY_INTERVAL {
+                        last_verify = std::time::Instant::now();
+                        if !state.sessions.verify(&token) {
+                            let event = patch("#ui-error", "outer", "<p id=\"ui-error\" data-init=\"window.location.replace('/login.html')\">Your session expired. Sign in again.</p>");
+                            let _ = tx.send(Ok(event)).await;
+                            break;
+                        }
                     }
                     if warning {
                         if tx.send(Ok(patch("#query-warning", "outer", "<p id=\"query-warning\" class=\"settings-note\">Some live queries were missed. Search history for the complete log.</p>"))).await.is_err() { break; }
@@ -193,19 +229,32 @@ pub(super) async fn queries(
                     if pending.is_empty() { continue; }
                     let config = state.config.load();
                     let mut html = String::new();
+                    let mut batch_len = 0usize;
                     while let Some(entry) = pending.pop_back() {
+                        let mac = state.network_tracker.find_mac(&entry.client_ip);
                         let historical = HistoricalLogEntry {
                             timestamp: entry.timestamp.duration_since(UNIX_EPOCH).map_or(0, |duration| duration.as_millis().min(i64::MAX as u128) as i64),
                             client_ip: entry.client_ip.to_string(), name: entry.name, qtype: entry.qtype.to_string(),
                             response_code: entry.response_code.to_string(), duration_ns: entry.duration_ns,
                             verdict: format!("{:?}", entry.verdict), resolver: entry.resolver.into_owned(),
                         };
-                        if let Ok(markup) = row(&config, &historical) { html.push_str(&markup); }
+                        if let Ok(markup) = row(&config, &historical, mac.as_deref()) {
+                            html.push_str(&markup);
+                            batch_len += 1;
+                        }
                     }
+                    if batch_len == 0 { continue; }
+                    if tx.send(Ok(patch("#query-rows", "prepend", &html))).await.is_err() { return; }
+                    sent_rows = sent_rows.saturating_add(batch_len);
                     // CSS selection bounds the DOM across pause/resume without
                     // a browser row model or per-session snapshot cache.
-                    for event in [patch("#query-rows", "prepend", &html), patch("#query-rows > :nth-child(n + 501)", "remove", "")] {
-                        if tx.send(Ok(event)).await.is_err() { return; }
+                    if sent_rows > 500
+                        && tx
+                            .send(Ok(patch("#query-rows > :nth-child(n + 501)", "remove", "")))
+                            .await
+                            .is_err()
+                    {
+                        return;
                     }
                     sequence = sequence.wrapping_add(1);
                     if tx.send(Ok(signals(json!({"stream_tick": sequence})))).await.is_err() { break; }
@@ -230,5 +279,34 @@ mod tests {
         assert!(verdict_matches("Pass", &FilterVerdict::Pass));
         assert!(verdict_matches("Pass", &FilterVerdict::Allow));
         assert!(!verdict_matches("Pass", &FilterVerdict::Block));
+    }
+
+    #[test]
+    fn patch_data_neutralizes_bare_cr_and_omits_empty_elements() {
+        let data = patch_data("#x", "outer", "<a>\rselector #y\rmode replace\r\n<b>");
+        assert!(!data.contains('\r'));
+        for line in data.lines().skip(2) {
+            assert!(line.starts_with("elements "), "unprefixed line: {line:?}");
+        }
+        assert_eq!(patch_data("#x", "remove", ""), "selector #x\nmode remove");
+    }
+
+    #[test]
+    fn alias_for_matches_compressed_ipv6_and_mac() {
+        let mut config = Config::default();
+        config.client_aliases.push(core_dns::config::ClientAlias {
+            identifier: "2001:0DB8::0001".into(),
+            name: "Desktop".into(),
+        });
+        config.client_aliases.push(core_dns::config::ClientAlias {
+            identifier: "aa-bb-cc-dd-ee-ff".into(),
+            name: "Phone".into(),
+        });
+        assert_eq!(alias_for(&config, "2001:db8::1", None), "Desktop");
+        assert_eq!(
+            alias_for(&config, "192.168.1.10", Some("AA:BB:CC:DD:EE:FF")),
+            "Phone"
+        );
+        assert_eq!(alias_for(&config, "192.168.1.11", None), "");
     }
 }
