@@ -14,7 +14,18 @@ pub fn parse_limited<P: AsRef<Path>>(
     conn.pragma_update(None, "trusted_schema", false)?;
     let mut rules = Vec::new();
 
-    if let Ok(mut stmt) = conn.prepare("SELECT type, domain FROM domainlist WHERE enabled = 1") {
+    let domainlist_exists: bool = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='domainlist'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        > 0;
+
+    if domainlist_exists
+        && let Ok(mut stmt) = conn.prepare("SELECT type, domain FROM domainlist WHERE enabled = 1")
+    {
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             // Skip malformed rows without discarding the rest of a large import.
@@ -67,18 +78,21 @@ pub fn parse_limited<P: AsRef<Path>>(
         .query_row(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='gravity'",
             [],
-            |row| row.get(0),
+            |row| row.get::<_, i64>(0),
         )
         .unwrap_or(0)
         > 0;
 
-    if table_exists && let Ok(mut stmt) = conn.prepare("SELECT domain FROM gravity") {
+    if table_exists && let Ok(mut stmt) = conn.prepare("SELECT DISTINCT domain FROM gravity") {
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let domain: String = match row.get(0) {
                 Ok(v) => v,
                 Err(_) => continue,
             };
+            if domain.len() > crate::MAX_RULE_LINE_BYTES {
+                return Err(crate::IngestError::LimitExceeded("pattern bytes"));
+            }
             if let Some(normalized) = normalize_domain(&domain) {
                 if rules.len() >= max_rules {
                     return Err(crate::IngestError::LimitExceeded("source rule count"));
@@ -147,5 +161,32 @@ mod tests {
         let rules = parse(file.path()).unwrap();
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].pattern, r"^ads\.example\.com$");
+    }
+
+    #[test]
+    fn test_domainlist_view_is_ignored_and_gravity_is_deduplicated_and_bounded() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let conn = Connection::open(file.path()).unwrap();
+        conn.execute_batch(
+            "CREATE VIEW domainlist AS SELECT 1 AS type, 'view.example.com' AS domain, 1 AS enabled;
+             CREATE TABLE gravity (domain TEXT);
+             INSERT INTO gravity VALUES ('dup.example.com'), ('dup.example.com');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let rules = parse(file.path()).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].pattern, "dup.example.com");
+
+        let oversized = "a".repeat(crate::MAX_RULE_LINE_BYTES + 1);
+        let conn = Connection::open(file.path()).unwrap();
+        conn.execute("INSERT INTO gravity VALUES (?1)", [oversized])
+            .unwrap();
+        drop(conn);
+        assert!(matches!(
+            parse(file.path()),
+            Err(crate::IngestError::LimitExceeded("pattern bytes"))
+        ));
     }
 }

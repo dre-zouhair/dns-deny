@@ -76,7 +76,15 @@ pub fn ingest_source(
     source: SourceData,
 ) -> Result<Vec<FilterRule>, IngestError> {
     let bytes = match source {
-        SourceData::Path(path) => read_source(path)?,
+        SourceData::Path(path) => {
+            if format == sniff::BlocklistFormat::GravityDb {
+                if std::fs::metadata(path)?.len() > MAX_SOURCE_BYTES as u64 {
+                    return Err(IngestError::LimitExceeded("source bytes"));
+                }
+                return parsers::gravity_db::parse_limited(path, MAX_SOURCE_RULES);
+            }
+            read_source(path)?
+        }
         SourceData::Bytes(bytes) => {
             if bytes.len() > MAX_SOURCE_BYTES {
                 return Err(IngestError::LimitExceeded("source bytes"));
@@ -201,6 +209,18 @@ mod tests {
 
         let patterns: Vec<&str> = rules.iter().map(|r| r.pattern.as_str()).collect();
         assert!(patterns.contains(&"gravity.example.com"), "{patterns:?}");
+    }
+
+    #[test]
+    fn test_ingest_source_gravity_db_via_path_enforces_size_limit() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file()
+            .set_len((MAX_SOURCE_BYTES + 1) as u64)
+            .unwrap();
+        assert!(matches!(
+            ingest_source(BlocklistFormat::GravityDb, SourceData::Path(file.path())),
+            Err(IngestError::LimitExceeded("source bytes"))
+        ));
     }
 
     #[test]
