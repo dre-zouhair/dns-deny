@@ -514,7 +514,7 @@ impl BlocklistUpdater {
         let mut denies = deny_lock.clone().lock_owned().await;
         let allow_path = self.file_path(allow_file);
         let deny_path = self.file_path(deny_file);
-        tokio::task::spawn_blocking(move || {
+        let changed = tokio::task::spawn_blocking(move || {
             let _permit = compile_permit;
             if regex {
                 regex::RegexBuilder::new(&pattern)
@@ -565,10 +565,14 @@ impl BlocklistUpdater {
             }
             **target = next_target;
             **opposite = next_opposite;
-            Ok(inserted)
+            Ok((inserted, removed))
         })
         .await
-        .map_err(std::io::Error::other)?
+        .map_err(std::io::Error::other)??;
+        if changed.0 || changed.1 {
+            self.sources_dirty.store(true, Ordering::Release);
+        }
+        Ok(changed.0)
     }
 
     pub async fn add_local_rule(&self, pattern: String, action: RuleAction) -> std::io::Result<()> {
@@ -632,7 +636,7 @@ impl BlocklistUpdater {
         let mut current = set.clone().lock_owned().await;
         let path = self.file_path(filename);
         let pattern = pattern.to_string();
-        tokio::task::spawn_blocking(move || {
+        let changed = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
             let mut next = current.clone();
             if normalized {
                 let wanted = pattern.trim_end_matches('.');
@@ -648,13 +652,17 @@ impl BlocklistUpdater {
             Ok(changed)
         })
         .await
-        .map_err(std::io::Error::other)?
+        .map_err(std::io::Error::other)??;
+        if changed {
+            self.sources_dirty.store(true, Ordering::Release);
+        }
+        Ok(changed)
     }
 
     pub async fn add_auto_deny(&self, pattern: String) -> std::io::Result<bool> {
         let mut current = self.auto_denies.clone().lock_owned().await;
         let path = self.file_path("auto_blocked.txt");
-        tokio::task::spawn_blocking(move || {
+        let inserted = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
             if current.contains(&pattern) || current.len() >= MAX_AUTO_DENY_RULES {
                 return Ok(false);
             }
@@ -665,7 +673,11 @@ impl BlocklistUpdater {
             Ok(true)
         })
         .await
-        .map_err(std::io::Error::other)?
+        .map_err(std::io::Error::other)??;
+        if inserted {
+            self.sources_dirty.store(true, Ordering::Release);
+        }
+        Ok(inserted)
     }
 
     pub async fn remove_auto_deny(&self, pattern: &str) -> std::io::Result<bool> {
@@ -911,6 +923,7 @@ impl BlocklistUpdater {
                 state.pattern_bytes = 0;
                 state.has_regex = false;
                 state.loaded = false;
+                self.sources_dirty.store(true, Ordering::Release);
             }
         }
         self.remove_cached_source(url).await;
@@ -1298,27 +1311,7 @@ impl BlocklistUpdater {
             }
         }
 
-        let should_rebuild = {
-            let sources = self.sources.lock().await;
-            let has_any_remote_rules = sources.values().any(|s| !s.last_rules.is_empty());
-            let has_any_local_rules = {
-                let allows = self.local_allows.lock().await;
-                let denies = self.local_denies.lock().await;
-                let regex_allows = self.regex_allows.lock().await;
-                let regex_denies = self.regex_denies.lock().await;
-                let auto_denies = self.auto_denies.lock().await;
-                !allows.is_empty()
-                    || !denies.is_empty()
-                    || !regex_allows.is_empty()
-                    || !regex_denies.is_empty()
-                    || !auto_denies.is_empty()
-            };
-
-            self.sources_dirty.load(Ordering::Acquire)
-                || any_changed
-                || has_any_local_rules
-                || !has_any_remote_rules
-        };
+        let should_rebuild = self.sources_dirty.load(Ordering::Acquire) || any_changed;
 
         if !should_rebuild {
             info!("No sources or local rules changed. Skipping reload.");
@@ -2069,6 +2062,48 @@ mod tests {
         // Validators were restored too, so the next refresh is conditional.
         let status = restarted.get_sources_status().await;
         assert_eq!(status, vec![(url, 1, true)]);
+    }
+
+    #[tokio::test]
+    async fn test_304_only_refresh_with_local_rules_skips_rebuild_and_keeps_cache() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                if attempt == 0 {
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 16\r\nConnection: close\r\n\r\nblocked.example\n").await.unwrap();
+                } else {
+                    socket.write_all(b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n").await.unwrap();
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = empty_engine();
+        let updater = BlocklistUpdater::new_with_dir(
+            engine.clone(),
+            vec![format!("http://{addr}/list")],
+            dir.path().into(),
+        );
+        updater
+            .add_local_rule("local-deny.example".into(), RuleAction::Deny)
+            .await
+            .unwrap();
+        updater.refresh().await.unwrap();
+
+        let name = Name::from_str("blocked.example.").unwrap();
+        assert_eq!(engine.check(&name), FilterVerdict::Block);
+        assert_eq!(engine.cache_entry_count(), 1);
+
+        // Second refresh gets only 304; verdict cache must remain intact (no rebuild).
+        updater.refresh().await.unwrap();
+        assert_eq!(engine.cache_entry_count(), 1);
+        server.await.unwrap();
     }
 
     #[tokio::test]
