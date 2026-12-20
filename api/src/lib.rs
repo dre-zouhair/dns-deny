@@ -2820,7 +2820,10 @@ fn fetch_historical_logs_internal(
         && !search.trim().is_empty()
     {
         conditions.push("name LIKE ? ESCAPE '\\'".to_string());
-        params.push(Box::new(format!("%{}%", escape_like_pattern(search.trim()))));
+        params.push(Box::new(format!(
+            "%{}%",
+            escape_like_pattern(search.trim())
+        )));
     }
 
     if let Some(ref v) = filter.verdict {

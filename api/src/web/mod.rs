@@ -414,9 +414,10 @@ async fn action(
                 .and_then(|query| serde_urlencoded::from_str(query).ok())
                 .map(Fields)
                 .unwrap_or_default();
-            let protection_html =
-                render::section_revealing(&state, &page, &section, &draft, &notice, &error, &secret)
-                    .await;
+            let protection_html = render::section_revealing(
+                &state, &page, &section, &draft, &notice, &error, &secret,
+            )
+            .await;
             match (
                 protection_html,
                 render::page_context_with_override(&state, target_page, &target_fields, None).await,
@@ -450,10 +451,7 @@ async fn action(
             render::section_revealing(&state, &page, &section, &draft, &notice, &error, &secret)
                 .await
                 .ok();
-        let mut page_fields = vec![(
-            "tab".into(),
-            render::section_tab(&page, &section).into(),
-        )];
+        let mut page_fields = vec![("tab".into(), render::section_tab(&page, &section).into())];
         if let Some(ref q) = active_q {
             page_fields.push(("q".into(), q.clone()));
         }
@@ -490,7 +488,9 @@ mod tests {
         headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
         headers.insert(
             header::REFERER,
-            HeaderValue::from_static("http://127.0.0.1:8080/lists.html?tab=allowdeny&q=ads.example"),
+            HeaderValue::from_static(
+                "http://127.0.0.1:8080/lists.html?tab=allowdeny&q=ads.example",
+            ),
         );
         assert_eq!(
             active_query(&Fields::default(), &headers).as_deref(),

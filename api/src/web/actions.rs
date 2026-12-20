@@ -669,15 +669,9 @@ pub(super) async fn apply(
             // Configure the transport through the shared handler. The flag
             // not exposed by this form is preserved atomically inside the
             // config update closure.
-            let _ = update_doh_config_inner(
-                state,
-                fields.checked("enabled"),
-                None,
-                active,
-                urls,
-            )
-            .await
-            .map_err(api_error)?;
+            let _ = update_doh_config_inner(state, fields.checked("enabled"), None, active, urls)
+                .await
+                .map_err(api_error)?;
             result.notice = "Encrypted upstream settings saved.".into();
         }
         ("shell", "protection") => {
@@ -722,7 +716,10 @@ fn is_numeric_label(label: &str) -> bool {
     if label.is_empty() {
         return false;
     }
-    if let Some(hex) = label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
         !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
     } else {
         label.bytes().all(|b| b.is_ascii_digit())
@@ -740,10 +737,9 @@ fn validate_remote_blocklist_url(raw: &str) -> WebResult<()> {
     let uri: Uri = raw
         .parse()
         .map_err(|_| "Enter a valid HTTP or HTTPS source URL")?;
-    if !uri
-        .scheme_str()
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-    {
+    if !uri.scheme_str().is_some_and(|scheme| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    }) {
         return Err("Enter an HTTP or HTTPS source URL".into());
     }
     let authority = uri

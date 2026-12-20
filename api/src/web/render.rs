@@ -523,8 +523,8 @@ pub(super) async fn section_revealing(
             for device in devices {
                 let ip = device.ip.to_string();
                 let mac = device.mac.unwrap_or_default();
-                let normalized_mac = (!mac.is_empty())
-                    .then(|| core_dns::config::normalize_device_identifier(&mac));
+                let normalized_mac =
+                    (!mac.is_empty()).then(|| core_dns::config::normalize_device_identifier(&mac));
                 let policy = normalized_mac
                     .as_deref()
                     .and_then(|id| runtime.device_policy(id))
@@ -550,9 +550,9 @@ pub(super) async fn section_revealing(
                     || alias.to_lowercase().contains(&q_lower)
                 {
                     let pause = runtime.device_pause(&ip, normalized_mac.as_deref(), now);
-                    let pause_id = pause.map(|(id, _)| id.to_owned()).unwrap_or_else(|| {
-                        normalized_mac.clone().unwrap_or_else(|| ip.clone())
-                    });
+                    let pause_id = pause
+                        .map(|(id, _)| id.to_owned())
+                        .unwrap_or_else(|| normalized_mac.clone().unwrap_or_else(|| ip.clone()));
                     let effective = runtime.effective_device_policy(
                         device.ip,
                         (!mac.is_empty()).then_some(mac.as_str()),
