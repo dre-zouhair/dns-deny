@@ -659,12 +659,11 @@ async fn auth_middleware(
 /// Server-rendered dashboard pages receive a fresh nonce in `reactive_page`.
 /// Dynamic values stay in text/data attributes, never executable expressions.
 ///
-/// The Datastar runtime and browser conveniences are self-hosted. Only font
-/// styles and files load remotely through styles.css's Google Fonts import.
+/// The Datastar runtime and browser conveniences are self-hosted.
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
      script-src 'self'; \
-     style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; \
-     font-src 'self' https://fonts.gstatic.com; \
+     style-src 'self' 'unsafe-inline'; \
+     font-src 'self'; \
      img-src 'self' data:; \
      connect-src 'self'; \
      object-src 'none'; \
@@ -1638,23 +1637,18 @@ async fn update_doh_config_inner(
     encrypted_upstream_url: String,
     doh_upstreams: Vec<String>,
 ) -> Result<Json<SuccessResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let replacement = if encrypted_upstream_enabled {
-        let mut urls = Vec::with_capacity(1 + doh_upstreams.len());
-        urls.push(encrypted_upstream_url.clone());
-        urls.extend(doh_upstreams.iter().cloned());
-        Some(Arc::new(
-            core_dns::doh::DohClient::with_upstreams(urls).map_err(|e| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(ErrorResponse {
-                        error: e.to_string(),
-                    }),
-                )
-            })?,
-        ))
-    } else {
-        None
-    };
+    let mut urls = Vec::with_capacity(1 + doh_upstreams.len());
+    urls.push(encrypted_upstream_url.clone());
+    urls.extend(doh_upstreams.iter().cloned());
+    let validated_client = core_dns::doh::DohClient::with_upstreams(urls).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+    })?;
+    let replacement = encrypted_upstream_enabled.then(|| Arc::new(validated_client));
 
     let previous = if encrypted_upstream_enabled {
         // Publish the live client before flipping encrypted_upstream_enabled = true
@@ -2450,11 +2444,20 @@ async fn add_alias(
     State(state): State<ApiState>,
     Json(payload): Json<AddAliasRequest>,
 ) -> Result<Json<SuccessResponse>, (StatusCode, Json<ErrorResponse>)> {
-    if payload.name.trim().is_empty() {
+    let trimmed_name = payload.name.trim();
+    if trimmed_name.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
                 error: "Alias name cannot be empty".to_string(),
+            }),
+        ));
+    }
+    if trimmed_name.chars().any(char::is_control) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "Alias name cannot contain control characters".to_string(),
             }),
         ));
     }
@@ -2608,11 +2611,10 @@ async fn add_local_dns(
     state
         .config
         .update("api:local-dns-add", |config| {
-            if config
-                .local_dns_records
-                .iter()
-                .any(|r| r.name == new_rec.name && r.record_type == new_rec.record_type)
-            {
+            if config.local_dns_records.iter().any(|r| {
+                r.name.eq_ignore_ascii_case(&new_rec.name)
+                    && r.record_type.eq_ignore_ascii_case(&new_rec.record_type)
+            }) {
                 return Err((
                     StatusCode::BAD_REQUEST,
                     "Record with this name and type already exists".to_string(),
@@ -2817,8 +2819,8 @@ fn fetch_historical_logs_internal(
     if let Some(ref search) = filter.q
         && !search.trim().is_empty()
     {
-        conditions.push("name LIKE ?".to_string());
-        params.push(Box::new(format!("%{}%", search.trim())));
+        conditions.push("name LIKE ? ESCAPE '\\'".to_string());
+        params.push(Box::new(format!("%{}%", escape_like_pattern(search.trim()))));
     }
 
     if let Some(ref v) = filter.verdict {
@@ -2978,6 +2980,41 @@ mod history_pagination_tests {
             ["logs_2024_01_01-3.test", "logs_2024_01_01-1.test"]
         );
     }
+
+    #[test]
+    fn log_search_escapes_sql_like_wildcards() {
+        let file = seed();
+        let conn = Connection::open(file.path()).unwrap();
+        conn.execute(
+            "INSERT INTO logs_2024_01_02 VALUES (1704153699000, '10.0.0.1', 'literal_100%.test', 'A', 'NoError', 1, 'Pass', 'up')",
+            [],
+        )
+        .unwrap();
+        let rows = fetch_historical_logs_internal(
+            file.path(),
+            LogQueryRequest {
+                q: Some("_100%".into()),
+                verdict: None,
+                client: None,
+                limit: Some(10),
+                offset: Some(0),
+            },
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "literal_100%.test");
+    }
+}
+
+fn escape_like_pattern(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
 }
 
 async fn get_logs(
@@ -3033,19 +3070,19 @@ async fn export_logs(
         "Timestamp,Client IP,Query Domain,Record Type,Response Code,Duration (ns),Verdict,Resolver / Upstream\n",
     );
     for log in logs {
-        let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(log.timestamp / 1000, 0)
+        let dt = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(log.timestamp)
             .unwrap_or_else(chrono::Utc::now);
         let time_str = dt.to_rfc3339();
 
         csv_data.push_str(&format!(
-            "{},{},\"{}\",{},{},{},{},\"{}\"\n",
-            time_str,
-            log.client_ip,
+            "\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",{},\"{}\",\"{}\"\n",
+            csv_escape(&time_str),
+            csv_escape(&log.client_ip),
             csv_escape(&log.name),
-            log.qtype,
-            log.response_code,
+            csv_escape(&log.qtype),
+            csv_escape(&log.response_code),
             log.duration_ns,
-            log.verdict,
+            csv_escape(&log.verdict),
             csv_escape(&log.resolver)
         ));
     }
