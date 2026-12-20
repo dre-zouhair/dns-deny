@@ -33,6 +33,12 @@ impl RateLimiter {
     }
 
     fn roll_windows(&mut self, now: Instant) {
+        if self.window_duration.is_zero() {
+            self.current.clear();
+            self.previous.clear();
+            self.window_start = now;
+            return;
+        }
         let elapsed = now
             .checked_duration_since(self.window_start)
             .unwrap_or_default();
@@ -85,6 +91,22 @@ impl RateLimiter {
     }
 }
 
+fn canonical_rate_limit_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return IpAddr::V4(v4);
+            }
+            // Group IPv6 clients by /64 prefix so privacy/SLAAC address
+            // rotation cannot bypass per-client rate limiting.
+            let mut octets = v6.octets();
+            octets[8..].fill(0);
+            IpAddr::V6(std::net::Ipv6Addr::from(octets))
+        }
+    }
+}
+
 pub struct RateLimiterSet {
     shards: Vec<Mutex<RateLimiter>>,
     hash_builder: RandomState,
@@ -119,6 +141,7 @@ impl RateLimiterSet {
     }
 
     pub fn check_and_increment(&self, ip: IpAddr, now: Instant) -> bool {
+        let ip = canonical_rate_limit_ip(ip);
         let mut limiter = self.shards[self.shard_index(ip)]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -126,10 +149,11 @@ impl RateLimiterSet {
     }
 
     pub fn check_and_increment_now(&self, ip: IpAddr) -> bool {
+        let ip = canonical_rate_limit_ip(ip);
+        let now = Instant::now();
         let mut limiter = self.shards[self.shard_index(ip)]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let now = Instant::now();
         limiter.check_and_increment(ip, now)
     }
 
@@ -201,5 +225,40 @@ mod tests {
         assert!(set.check_and_increment(ip, start));
         assert!(!set.check_and_increment(ip, start));
         assert!(set.total_entries() <= 128);
+    }
+
+    #[test]
+    fn ipv6_addresses_share_a_64_bucket_and_mapped_ipv4_unwraps() {
+        let start = Instant::now();
+        let set = RateLimiterSet::new(2, 64, Duration::from_secs(1), start);
+        let a: IpAddr = "2001:db8:abcd:1::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:abcd:1::ffff".parse().unwrap();
+        let other_subnet: IpAddr = "2001:db8:abcd:2::1".parse().unwrap();
+        assert!(set.check_and_increment(a, start));
+        assert!(set.check_and_increment(b, start));
+        assert!(!set.check_and_increment(b, start));
+        assert!(set.check_and_increment(other_subnet, start));
+
+        let mapped_a: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
+        let v4_a: IpAddr = "192.0.2.1".parse().unwrap();
+        let v4_b: IpAddr = "192.0.2.2".parse().unwrap();
+        assert!(set.check_and_increment(mapped_a, start));
+        assert!(set.check_and_increment(v4_a, start));
+        assert!(!set.check_and_increment(mapped_a, start));
+        assert!(set.check_and_increment(v4_b, start));
+    }
+
+    #[test]
+    fn zero_and_huge_window_durations_do_not_panic_or_stall() {
+        let start = Instant::now();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        let mut zero = RateLimiter::new(1, 10, Duration::ZERO, start);
+        assert!(zero.check_and_increment(ip, start));
+        assert!(zero.check_and_increment(ip, start));
+
+        let mut huge = RateLimiter::new(1, 10, Duration::MAX, start);
+        assert!(huge.check_and_increment(ip, start));
+        assert!(!huge.check_and_increment(ip, start + Duration::from_secs(10)));
     }
 }

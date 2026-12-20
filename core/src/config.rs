@@ -298,6 +298,7 @@ pub fn now_epoch() -> i64 {
 /// double, so the admin UI can compare it without precision loss.
 pub const INDEFINITE_PAUSE_EPOCH: i64 = 253_402_300_799;
 pub const MAX_DEVICE_PAUSE_DURATION_SECS: u64 = 48 * 60 * 60;
+pub const MAX_RATELIMIT_WINDOW_DURATION_SECS: u64 = 86_400; // 24 hours
 
 /// A single pausable unit of protection: the whole server, one blocklist
 /// category, app/service, or device (IP or MAC identity).
@@ -538,8 +539,12 @@ impl Config {
         if self.ratelimit_qps_per_worker == 0 {
             return Err("ratelimit_qps_per_worker must be > 0".to_string());
         }
-        if self.ratelimit_window_duration_secs == 0 {
-            return Err("ratelimit_window_duration_secs must be > 0".to_string());
+        if self.ratelimit_window_duration_secs == 0
+            || self.ratelimit_window_duration_secs > MAX_RATELIMIT_WINDOW_DURATION_SECS
+        {
+            return Err(format!(
+                "ratelimit_window_duration_secs must be between 1 and {MAX_RATELIMIT_WINDOW_DURATION_SECS}"
+            ));
         }
         if self.ratelimit_max_ips == 0 {
             return Err("ratelimit_max_ips must be > 0".to_string());
@@ -1825,6 +1830,12 @@ pub(crate) mod tests {
     fn test_zero_ratelimit_fails() {
         let mut c = base_config();
         c.ratelimit_qps_per_worker = 0;
+        assert!(c.validate().is_err());
+
+        let mut c = base_config();
+        c.ratelimit_window_duration_secs = 0;
+        assert!(c.validate().is_err());
+        c.ratelimit_window_duration_secs = MAX_RATELIMIT_WINDOW_DURATION_SECS + 1;
         assert!(c.validate().is_err());
     }
 
