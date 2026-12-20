@@ -3,7 +3,10 @@ use filter::FilterVerdict;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::time::MissedTickBehavior;
+
+static STREAM_NONCE: AtomicU64 = AtomicU64::new(0);
 
 fn filters(fields: &Fields) -> LogQueryRequest {
     LogQueryRequest {
@@ -66,7 +69,8 @@ pub(super) async fn history(
     context["mode"] = json!(mode);
     context["logging_enabled"] = json!(state.logger.is_some());
     context["params"] = json!(query_params);
-    context["stream_key"] = json!(stream_key(&stream_url));
+    let nonce = STREAM_NONCE.fetch_add(1, Ordering::Relaxed);
+    context["stream_key"] = json!(format!("{}-{nonce}", stream_key(&stream_url)));
     context["stream_url"] = json!(stream_url);
     let config = state.config.load();
     let client_filter = fields.get("client").trim();
@@ -213,6 +217,7 @@ pub(super) async fn queries(
         let mut pending = VecDeque::with_capacity(500);
         let mut sequence = 0u64;
         let mut sent_rows = 0usize;
+        let mut pruned_initial = false;
         let mut warning = false;
         if !state.sessions.verify(&token) {
             let _ = tx.send(Ok(session_expired_event())).await;
@@ -275,9 +280,9 @@ pub(super) async fn queries(
                     if batch_len == 0 { continue; }
                     if tx.send(Ok(patch("#query-rows", "prepend", &html))).await.is_err() { return; }
                     sent_rows = sent_rows.saturating_add(batch_len);
-                    // CSS selection bounds the DOM across pause/resume without
-                    // a browser row model or per-session snapshot cache.
-                    if sent_rows > 500
+                    // CSS selection bounds the DOM across pause/resume and filter
+                    // switches without a browser row model or per-session snapshot cache.
+                    if (!pruned_initial || sent_rows > 500)
                         && tx
                             .send(Ok(patch("#query-rows > :nth-child(n + 501)", "remove", "")))
                             .await
@@ -285,6 +290,7 @@ pub(super) async fn queries(
                     {
                         return;
                     }
+                    pruned_initial = true;
                     sequence = sequence.wrapping_add(1);
                     if tx.send(Ok(signals(json!({"stream_tick": sequence})))).await.is_err() { break; }
                 }
