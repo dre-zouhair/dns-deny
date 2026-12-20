@@ -76,7 +76,7 @@ pub(super) async fn history(
         .into_iter()
         .map(|device| {
             let ip = device.ip.to_string();
-            let name = alias_for(&config, &ip, device.mac.as_deref());
+            let name = alias_for(&config.client_aliases, &ip, device.mac.as_deref());
             let selected = !client_filter.is_empty()
                 && core_dns::config::device_identifiers_match(&ip, client_filter);
             if selected {
@@ -86,7 +86,7 @@ pub(super) async fn history(
         })
         .collect();
     if !client_filter.is_empty() && !has_selected_client {
-        let name = alias_for(&config, client_filter, None);
+        let name = alias_for(&config.client_aliases, client_filter, None);
         clients.push(json!({"ip": client_filter, "name": name, "selected": true}));
     }
     context["clients"] = json!(clients);
@@ -120,9 +120,8 @@ pub(super) async fn history(
     Ok(())
 }
 
-fn alias_for(config: &Config, ip: &str, mac: Option<&str>) -> String {
-    config
-        .client_aliases
+fn alias_for(aliases: &[core_dns::config::ClientAlias], ip: &str, mac: Option<&str>) -> String {
+    aliases
         .iter()
         .find(|alias| {
             core_dns::config::device_identifiers_match(&alias.identifier, ip)
@@ -145,7 +144,7 @@ fn row(config: &Config, entry: &HistoricalLogEntry, mac: Option<&str>) -> WebRes
     };
     render::template(
         "row.html",
-        json!({"entry": entry, "time": timestamp, "duration": duration, "alias": alias_for(config, &entry.client_ip, mac)}),
+        json!({"entry": entry, "time": timestamp, "duration": duration, "alias": alias_for(&config.client_aliases, &entry.client_ip, mac)}),
     )
 }
 
@@ -323,21 +322,22 @@ mod tests {
 
     #[test]
     fn alias_for_matches_compressed_ipv6_and_mac() {
-        let mut config = Config::default();
-        config.client_aliases.push(core_dns::config::ClientAlias {
-            identifier: "2001:0DB8::0001".into(),
-            name: "Desktop".into(),
-        });
-        config.client_aliases.push(core_dns::config::ClientAlias {
-            identifier: "aa-bb-cc-dd-ee-ff".into(),
-            name: "Phone".into(),
-        });
-        assert_eq!(alias_for(&config, "2001:db8::1", None), "Desktop");
+        let aliases = [
+            core_dns::config::ClientAlias {
+                identifier: "2001:0DB8::0001".into(),
+                name: "Desktop".into(),
+            },
+            core_dns::config::ClientAlias {
+                identifier: "aa-bb-cc-dd-ee-ff".into(),
+                name: "Phone".into(),
+            },
+        ];
+        assert_eq!(alias_for(&aliases, "2001:db8::1", None), "Desktop");
         assert_eq!(
-            alias_for(&config, "192.168.1.10", Some("AA:BB:CC:DD:EE:FF")),
+            alias_for(&aliases, "192.168.1.10", Some("AA:BB:CC:DD:EE:FF")),
             "Phone"
         );
-        assert_eq!(alias_for(&config, "192.168.1.11", None), "");
+        assert_eq!(alias_for(&aliases, "192.168.1.11", None), "");
     }
 
     #[test]
