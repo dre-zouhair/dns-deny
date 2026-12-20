@@ -57,7 +57,8 @@ impl QueryLogger {
             );
         }
 
-        let worker_handle = spawn_logger_supervisor(db_path.clone(), rx, shutdown_rx);
+        let worker_handle =
+            spawn_logger_supervisor(db_path.clone(), rx, dropped_count.clone(), shutdown_rx);
 
         spawn_stats_backfill(db_path.clone());
 
@@ -159,6 +160,7 @@ fn restart_backoff(consecutive_failures: u32) -> Duration {
 fn spawn_logger_supervisor(
     db_path: PathBuf,
     rx: Arc<Mutex<Receiver<LogEntry>>>,
+    dropped_count: Arc<AtomicU64>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -171,11 +173,19 @@ fn spawn_logger_supervisor(
             let db_path_clone = db_path.clone();
             let rx_clone = rx.clone();
             let batch_clone = batch.clone();
+            let dropped_count_clone = dropped_count.clone();
             let shutdown_rx_clone = shutdown_rx.clone();
             let attempt_start = Instant::now();
 
             let handle = tokio::spawn(async move {
-                run_worker(db_path_clone, rx_clone, batch_clone, shutdown_rx_clone).await
+                run_worker(
+                    db_path_clone,
+                    rx_clone,
+                    batch_clone,
+                    dropped_count_clone,
+                    shutdown_rx_clone,
+                )
+                .await
             });
 
             match handle.await {
@@ -322,13 +332,42 @@ fn initialize_database(db_path: &Path) -> Result<(), rusqlite::Error> {
 /// Most entries a batch holds before it is flushed early.
 const MAX_BATCH_ENTRIES: usize = 500;
 
+/// Hard cap on pending entries retained across persistent DB errors so a
+/// failing database cannot cause unbounded memory growth.
+const MAX_PENDING_BATCH_ENTRIES: usize = MAX_BATCH_ENTRIES * 20;
+
 /// Maximum wait before flushing, even under continuous low-volume traffic.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Appends `entry` unless `batch` has reached `max_pending`, in which case
+/// the entry is dropped and `dropped_count` is incremented. Returns `true`
+/// when a flush should be attempted.
+fn push_batch_entry(
+    batch: &mut Vec<LogEntry>,
+    entry: LogEntry,
+    max_pending: usize,
+    dropped_count: &AtomicU64,
+) -> bool {
+    if batch.len() >= max_pending {
+        let prev = dropped_count.fetch_add(1, Ordering::Relaxed);
+        if prev.is_multiple_of(1000) {
+            warn!(
+                "Query log pending batch full ({} entries). Dropped {} logs so far",
+                max_pending,
+                prev + 1
+            );
+        }
+        return true;
+    }
+    batch.push(entry);
+    batch.len() >= MAX_BATCH_ENTRIES
+}
 
 async fn run_worker(
     db_path: PathBuf,
     rx: Arc<Mutex<Receiver<LogEntry>>>,
     batch: Arc<Mutex<Vec<LogEntry>>>,
+    dropped_count: Arc<AtomicU64>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut conn = Some(
@@ -344,6 +383,9 @@ async fn run_worker(
     let mut rx = rx.lock().await;
     let mut ticker = tokio::time::interval(FLUSH_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Consume the immediate tick at t=0 so periodic pruning does not fire
+    // immediately on startup and spin-restart if schema initialization failed.
+    ticker.tick().await;
     let mut last_pruned_hour = None;
     let mut shutdown_requested = *shutdown_rx.borrow();
 
@@ -353,8 +395,12 @@ async fn run_worker(
                 Some(entry) => {
                     let full = {
                         let mut batch_lock = batch.lock().await;
-                        batch_lock.push(entry);
-                        batch_lock.len() >= MAX_BATCH_ENTRIES
+                        push_batch_entry(
+                            &mut batch_lock,
+                            entry,
+                            MAX_PENDING_BATCH_ENTRIES,
+                            &dropped_count,
+                        )
                     };
                     if full {
                         flush(&mut conn, &batch).await?;
@@ -385,8 +431,12 @@ async fn run_worker(
     while let Ok(entry) = rx.try_recv() {
         let full = {
             let mut batch_lock = batch.lock().await;
-            batch_lock.push(entry);
-            batch_lock.len() >= MAX_BATCH_ENTRIES
+            push_batch_entry(
+                &mut batch_lock,
+                entry,
+                MAX_PENDING_BATCH_ENTRIES,
+                &dropped_count,
+            )
         };
         if full {
             flush(&mut conn, &batch).await?;
@@ -566,7 +616,21 @@ fn retention_sweep_blocking(db_path: &Path, retention_days: i64) -> rusqlite::Re
 
     // Drop only fully expired UTC days. Comparing midnight against an instant
     // would discard the boundary partition before all of its entries expire.
-    let threshold_date = (chrono::Utc::now() - chrono::Duration::days(retention_days)).date_naive();
+    let today = chrono::Utc::now().date_naive();
+    let Some(delta) = chrono::TimeDelta::try_days(retention_days) else {
+        warn!(
+            "retention_days={} is out of range; skipping retention sweep",
+            retention_days
+        );
+        return Ok(());
+    };
+    let Some(threshold_date) = today.checked_sub_signed(delta) else {
+        warn!(
+            "retention_days={} overflows calendar date; skipping retention sweep",
+            retention_days
+        );
+        return Ok(());
+    };
     let mut tables_to_drop = Vec::new();
 
     while let Some(row) = rows.next()? {
@@ -580,6 +644,8 @@ fn retention_sweep_blocking(db_path: &Path, retention_days: i64) -> rusqlite::Re
             }
         }
     }
+    drop(rows);
+    drop(stmt);
 
     for table in tables_to_drop {
         info!("Dropping expired log partition table: {}", table);
@@ -591,6 +657,26 @@ fn retention_sweep_blocking(db_path: &Path, retention_days: i64) -> rusqlite::Re
         .signed_duration_since(chrono::DateTime::UNIX_EPOCH.date_naive())
         .num_days();
     stats::delete_before(&conn, threshold_day)?;
+
+    // Remove stale backfill markers for expired partitions so stats_meta does
+    // not accumulate entries indefinitely.
+    let mut meta_stmt =
+        conn.prepare("SELECT key FROM stats_meta WHERE key LIKE 'backfilled:logs_%'")?;
+    let stale_markers: Vec<String> = meta_stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .filter_map(Result::ok)
+        .filter(|key| {
+            key.strip_prefix("backfilled:").is_some_and(|table_name| {
+                stats::is_partition_name(table_name)
+                    && chrono::NaiveDate::parse_from_str(&table_name[5..], "%Y_%m_%d")
+                        .is_ok_and(|date| date < threshold_date)
+            })
+        })
+        .collect();
+    drop(meta_stmt);
+    for key in stale_markers {
+        conn.execute("DELETE FROM stats_meta WHERE key = ?1", [key])?;
+    }
 
     Ok(())
 }
@@ -946,5 +1032,72 @@ mod tests {
         let conn = Connection::open(&db_path).unwrap();
         let totals = stats::totals(&conn, stats::Window::All, now_epoch_ms()).unwrap();
         assert_eq!(totals.total, 75, "all queued entries must be flushed on shutdown");
+    }
+
+    #[test]
+    fn test_push_batch_entry_caps_pending_batch_and_counts_drops() {
+        let dropped = AtomicU64::new(0);
+        let mut batch = Vec::new();
+        assert!(!push_batch_entry(
+            &mut batch,
+            sample_entry("one.example"),
+            2,
+            &dropped
+        ));
+        assert!(!push_batch_entry(
+            &mut batch,
+            sample_entry("two.example"),
+            2,
+            &dropped
+        ));
+        assert!(push_batch_entry(
+            &mut batch,
+            sample_entry("three.example"),
+            2,
+            &dropped
+        ));
+        assert_eq!(batch.len(), 2);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_retention_sweep_handles_extreme_days_and_cleans_stale_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("retention_hardening.db");
+        initialize_database(&db_path).unwrap();
+
+        let recent_table = chrono::Utc::now()
+            .date_naive()
+            .format("logs_%Y_%m_%d")
+            .to_string();
+        let recent_marker = format!("backfilled:{recent_table}");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO stats_meta (key, value) VALUES
+                ('backfilled:logs_2000_01_01', 1),
+                (?1, 1)",
+            [&recent_marker],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Huge or overflowing retention_days must not panic.
+        retention_sweep_blocking(&db_path, i64::MAX).unwrap();
+        retention_sweep_blocking(&db_path, i64::MIN).unwrap();
+
+        // Normal sweep removes stale backfill markers while preserving recent
+        // ones and rollup_start_ms.
+        retention_sweep_blocking(&db_path, 90).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        let keys: Vec<String> = conn
+            .prepare("SELECT key FROM stats_meta ORDER BY key")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(keys.contains(&"rollup_start_ms".to_string()));
+        assert!(keys.contains(&recent_marker));
+        assert!(!keys.contains(&"backfilled:logs_2000_01_01".to_string()));
     }
 }
