@@ -44,9 +44,9 @@ pub fn parse_limited<P: AsRef<Path>>(
                 } else {
                     continue;
                 }
-            } else if regex::Regex::new(&domain).is_ok() {
+            } else if regex::Regex::new(&domain).is_ok_and(|re| !re.is_match("")) {
                 // Pi-hole regexes are POSIX ERE; skip any that aren't valid
-                // Rust regexes, same as the plain regex-list parser does.
+                // Rust regexes or that match the empty string (match-all).
                 domain
             } else {
                 continue;
@@ -129,5 +129,23 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_match_all_regex_row_is_skipped() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let conn = Connection::open(file.path()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE domainlist (type INTEGER, domain TEXT, enabled INTEGER);
+             INSERT INTO domainlist (type, domain, enabled) VALUES (3, '@@||example.com^', 1);
+             INSERT INTO domainlist (type, domain, enabled) VALUES (3, '.*', 1);
+             INSERT INTO domainlist (type, domain, enabled) VALUES (3, '^ads\\.example\\.com$', 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let rules = parse(file.path()).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].pattern, r"^ads\.example\.com$");
     }
 }

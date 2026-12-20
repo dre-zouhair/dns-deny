@@ -16,7 +16,7 @@ pub fn parse_limited(
             continue;
         }
 
-        if regex::Regex::new(line).is_ok() {
+        if regex::Regex::new(line).is_ok_and(|re| !re.is_match("")) {
             if rules.len() >= max_rules {
                 return Err(crate::IngestError::LimitExceeded("source rule count"));
             }
@@ -28,4 +28,19 @@ pub fn parse_limited(
         }
     }
     Ok(rules)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rejects_match_all_regexes() {
+        let rules = parse(
+            "@@||example.com^\n.*\n^\n(foo|)\n^ads\\.example\\.com$\n",
+            RuleAction::Deny,
+        );
+        assert_eq!(rules.len(), 1, "{rules:?}");
+        assert_eq!(rules[0].pattern, r"^ads\.example\.com$");
+    }
 }

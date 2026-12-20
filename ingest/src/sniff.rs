@@ -34,7 +34,14 @@ pub fn sniff_format(bytes: &[u8]) -> BlocklistFormat {
     let mut plain_score = 0;
 
     for line in &non_comment_lines {
-        if line.starts_with("||") || line.contains("##") || line.contains("#@#") {
+        if line.starts_with("||")
+            || line.starts_with("@@||")
+            || line.contains("##")
+            || line.contains("#@#")
+            || line
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("[adblock"))
+        {
             adblock_score += 1;
         } else {
             let tokens: Vec<&str> = line.split_whitespace().collect();
@@ -108,5 +115,19 @@ mod tests {
     fn test_majority_hosts_still_detected() {
         let content = "0.0.0.0 a1.example.com\n0.0.0.0 a2.example.com\n0.0.0.0 a3.example.com\nplain.example.com\n";
         assert_eq!(sniff_format(content.as_bytes()), BlocklistFormat::HostsFile);
+    }
+
+    #[test]
+    fn test_adblock_allowlist_and_header_detected_as_adblock() {
+        let allow_only = "@@||trusted.example.com^\n@@||other.example.com^\n";
+        assert_eq!(
+            sniff_format(allow_only.as_bytes()),
+            BlocklistFormat::AdblockSyntax
+        );
+        let with_header = "[Adblock Plus 2.0]\n@@||trusted.example.com^\n";
+        assert_eq!(
+            sniff_format(with_header.as_bytes()),
+            BlocklistFormat::AdblockSyntax
+        );
     }
 }
