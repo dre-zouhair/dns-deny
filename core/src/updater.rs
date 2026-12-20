@@ -28,6 +28,7 @@ pub struct SourceState {
     active: bool,
     loaded: bool,
     has_regex: bool,
+    version: u64,
 }
 
 /// Cached downloads keep filtering active at startup, even without network access.
@@ -299,6 +300,8 @@ pub struct BlocklistUpdater {
     reconcile_lock: Mutex<()>,
     reconciled_revision: AtomicI64,
     next_source_transition: AtomicI64,
+    /// Serializes cache file writes, removals, and pruning (lock order: `cache_lock -> sources`).
+    cache_lock: Mutex<()>,
 }
 
 impl BlocklistUpdater {
@@ -311,6 +314,7 @@ impl BlocklistUpdater {
             .sum();
         count += self.local_denies.lock().await.len();
         count += self.local_allows.lock().await.len();
+        count += self.auto_denies.lock().await.len();
         count += self.regex_denies.lock().await.len();
         count += self.regex_allows.lock().await.len();
         count
@@ -365,6 +369,7 @@ impl BlocklistUpdater {
                     active: true,
                     loaded: false,
                     has_regex: false,
+                    version: 0,
                 },
             );
         }
@@ -425,6 +430,7 @@ impl BlocklistUpdater {
             next_source_transition: AtomicI64::new(0),
             rebuild_requested: AtomicBool::new(false),
             rebuild_running: AtomicBool::new(false),
+            cache_lock: Mutex::new(()),
         }
     }
 
@@ -576,7 +582,13 @@ impl BlocklistUpdater {
     }
 
     pub async fn add_local_rule(&self, pattern: String, action: RuleAction) -> std::io::Result<()> {
-        self.change_rule(pattern, action, false).await.map(|_| ())
+        let Some(normalized) = ingest::normalize_domain(&pattern) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Invalid domain pattern",
+            ));
+        };
+        self.change_rule(normalized, action, false).await.map(|_| ())
     }
 
     pub async fn remove_local_rule(
@@ -588,7 +600,9 @@ impl BlocklistUpdater {
             RuleAction::Allow => (&self.local_allows, "local_allow.txt"),
             RuleAction::Deny => (&self.local_denies, "local_deny.txt"),
         };
-        self.remove_rule(set, filename, pattern, false).await
+        let normalized = ingest::normalize_domain(pattern);
+        let target = normalized.as_deref().unwrap_or_else(|| pattern.trim());
+        self.remove_rule(set, filename, target, true).await
     }
 
     fn file_path(&self, filename: &str) -> PathBuf {
@@ -660,6 +674,12 @@ impl BlocklistUpdater {
     }
 
     pub async fn add_auto_deny(&self, pattern: String) -> std::io::Result<bool> {
+        let Some(pattern) = ingest::normalize_domain(&pattern) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Invalid domain pattern",
+            ));
+        };
         let mut current = self.auto_denies.clone().lock_owned().await;
         let path = self.file_path("auto_blocked.txt");
         let inserted = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
@@ -765,16 +785,20 @@ impl BlocklistUpdater {
                     active: true,
                     loaded: false,
                     has_regex: false,
+                    version: 0,
                 },
             );
         }
     }
 
     pub async fn remove_source(&self, url: &str) -> bool {
-        let mut sources = self.sources.lock().await;
-        let removed = sources.remove(url).is_some();
+        let removed = {
+            let mut sources = self.sources.lock().await;
+            sources.remove(url).is_some()
+        };
         if removed {
             self.sources_dirty.store(true, Ordering::Release);
+            self.remove_cached_source(url).await;
         }
         removed
     }
@@ -802,6 +826,7 @@ impl BlocklistUpdater {
                         active: true,
                         loaded: false,
                         has_regex: false,
+                        version: 0,
                     },
                 );
                 self.sources_dirty.store(true, Ordering::Release);
@@ -886,12 +911,14 @@ impl BlocklistUpdater {
             let now = crate::config::now_epoch();
             let current = runtime.config();
             let active = current.active_blocklist_urls(now);
-            let keep: HashSet<String> = current.configured_blocklist_urls().into_iter().collect();
+            let keep_urls = current.configured_blocklist_urls();
+            let keep: HashSet<String> = keep_urls.iter().cloned().collect();
             self.sync_source_states(&active).await;
             self.sources
                 .lock()
                 .await
                 .retain(|url, _| keep.contains(url));
+            self.prune_cached_sources(&keep_urls).await;
             self.restore_cached_sources().await;
             self.restore_local_sources().await;
             if self.sources_dirty.load(Ordering::Acquire) {
@@ -923,6 +950,7 @@ impl BlocklistUpdater {
                 state.pattern_bytes = 0;
                 state.has_regex = false;
                 state.loaded = false;
+                state.version = state.version.wrapping_add(1);
                 self.sources_dirty.store(true, Ordering::Release);
             }
         }
@@ -949,6 +977,41 @@ impl BlocklistUpdater {
         last_modified: Option<&str>,
         body: &[u8],
     ) -> std::io::Result<()> {
+        let _cache_guard = self.cache_lock.lock().await;
+        self.write_cached_source_locked(url, etag, last_modified, body)
+            .await
+    }
+
+    async fn write_cached_source_if_current(
+        &self,
+        url: &str,
+        expected_version: u64,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        let _cache_guard = self.cache_lock.lock().await;
+        let still_current = self
+            .sources
+            .lock()
+            .await
+            .get(url)
+            .is_some_and(|s| s.active && s.loaded && s.version == expected_version);
+        if !still_current {
+            return Ok(());
+        }
+        self.write_cached_source_locked(url, etag, last_modified, body)
+            .await
+    }
+
+    async fn write_cached_source_locked(
+        &self,
+        url: &str,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
         let (data_path, meta_path) = self.cache_paths(url);
         if let Some(dir) = data_path.parent() {
             tokio::fs::create_dir_all(dir).await?;
@@ -961,13 +1024,24 @@ impl BlocklistUpdater {
         );
         for (path, contents) in [(&data_path, body), (&meta_path, meta.as_bytes())] {
             let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-            tokio::fs::write(&tmp, contents).await?;
-            tokio::fs::rename(&tmp, path).await?;
+            let result = async {
+                let mut file = tokio::fs::File::create(&tmp).await?;
+                file.write_all(contents).await?;
+                file.flush().await?;
+                file.sync_all().await?;
+                tokio::fs::rename(&tmp, path).await
+            }
+            .await;
+            if result.is_err() {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return result;
+            }
         }
         Ok(())
     }
 
     async fn remove_cached_source(&self, url: &str) {
+        let _cache_guard = self.cache_lock.lock().await;
         let (data_path, meta_path) = self.cache_paths(url);
         let _ = tokio::fs::remove_file(meta_path).await;
         let _ = tokio::fs::remove_file(data_path).await;
@@ -990,7 +1064,7 @@ impl BlocklistUpdater {
             let sources = self.sources.lock().await;
             sources
                 .values()
-                .filter(|s| is_remote_source(&s.url) && !s.loaded)
+                .filter(|s| s.active && is_remote_source(&s.url) && !s.loaded)
                 .map(|s| s.url.clone())
                 .collect()
         };
@@ -1030,6 +1104,7 @@ impl BlocklistUpdater {
             let mut sources = self.sources.lock().await;
             if retained_rules_fit(&sources, &url, rules.len(), pattern_bytes)
                 && let Some(state) = sources.get_mut(&url)
+                && state.active
                 && !state.loaded
             {
                 info!(
@@ -1054,6 +1129,7 @@ impl BlocklistUpdater {
     }
 
     async fn prune_cached_sources(&self, keep_urls: &[String]) {
+        let _cache_guard = self.cache_lock.lock().await;
         let keep: HashSet<String> = keep_urls.iter().map(|u| cache_key(u)).collect();
         let Ok(mut entries) = tokio::fs::read_dir(self.file_path(CACHE_DIR)).await else {
             return;
@@ -1095,7 +1171,7 @@ impl BlocklistUpdater {
     ) -> Result<Option<FetchedSource>, Box<dyn std::error::Error + Send + Sync>> {
         // The same byte/rule limits apply to local, remote and cached input.
         if url.starts_with('/') || url.starts_with("file://") {
-            let path = PathBuf::from(url.trim_start_matches("file://"));
+            let path = PathBuf::from(url.strip_prefix("file://").unwrap_or(url));
             let import_permit = self.import_slots.clone().acquire_owned().await?;
             let buffer = read_source(path, import_permit).await?;
             let (buffer, rules, pattern_bytes, has_regex) = parse_blocklist(buffer).await?;
@@ -1268,7 +1344,7 @@ impl BlocklistUpdater {
                         continue;
                     }
                     // The source may have been removed while we were fetching.
-                    if let Some(state) = sources.get_mut(&url) {
+                    let expected_version = if let Some(state) = sources.get_mut(&url) {
                         if !state.active {
                             continue;
                         }
@@ -1278,20 +1354,23 @@ impl BlocklistUpdater {
                         state.pattern_bytes = fetched.pattern_bytes;
                         state.has_regex = fetched.has_regex;
                         state.loaded = true;
+                        state.version = state.version.wrapping_add(1);
                         any_changed = true;
                         info!(
                             "Successfully updated source: {} (found {} rules)",
                             url,
                             state.last_rules.len()
                         );
+                        state.version
                     } else {
                         continue;
-                    }
+                    };
                     drop(sources);
                     if let Some(bytes) = fetched.body.take()
                         && let Err(error) = self
-                            .write_cached_source(
+                            .write_cached_source_if_current(
                                 &url,
+                                expected_version,
                                 fetched.etag.as_deref(),
                                 fetched.last_modified.as_deref(),
                                 &bytes,
@@ -2351,6 +2430,7 @@ mod import_security_tests {
                 active: true,
                 loaded: false,
                 has_regex: false,
+                version: 0,
             },
         )]);
         let new = [FilterRule {
@@ -2407,5 +2487,90 @@ mod import_security_tests {
         // Loopback initial URL must still not redirect to link-local/private non-loopback.
         let metadata = reqwest::Url::parse("http://169.254.169.254/latest/meta-data/").unwrap();
         assert!(!is_redirect_target_allowed(Some(&loopback), &metadata));
+    }
+
+    #[tokio::test]
+    async fn updater_normalizes_rules_counts_auto_denies_prunes_and_skips_inactive_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let active_url = "https://lists.example.com/active.txt".to_string();
+        let paused_url = "https://lists.example.com/paused.txt".to_string();
+        let updater = BlocklistUpdater::new_with_dir(
+            Arc::new(FilterEngine::new(FilterSnapshot::new(
+                ExactFilter::new(),
+                SubdomainTrie::new(),
+                RegexFilter::empty(),
+            ))),
+            vec![active_url.clone(), paused_url.clone()],
+            dir.path().into(),
+        );
+
+        // Local rules and auto-denies are normalized on insert and remove.
+        updater
+            .add_local_rule("  Mixed.Case.Example.  ".into(), RuleAction::Deny)
+            .await
+            .unwrap();
+        assert!(updater.local_denies.lock().await.contains("mixed.case.example"));
+        assert!(
+            updater
+                .add_local_rule("*.bad.example".into(), RuleAction::Deny)
+                .await
+                .is_err()
+        );
+        assert!(
+            updater
+                .remove_local_rule("MIXED.CASE.EXAMPLE.", RuleAction::Deny)
+                .await
+                .unwrap()
+        );
+        assert!(updater.local_denies.lock().await.is_empty());
+
+        assert!(
+            updater
+                .add_auto_deny("  Auto.Example.  ".into())
+                .await
+                .unwrap()
+        );
+        assert!(updater.auto_denies.lock().await.contains("auto.example"));
+        assert!(updater.add_auto_deny("*.invalid".into()).await.is_err());
+        assert_eq!(updater.total_rules_count().await, 1);
+
+        // Inactive/paused remote source cache is not restored into memory.
+        updater
+            .write_cached_source(&active_url, None, None, b"a.example\n")
+            .await
+            .unwrap();
+        updater
+            .write_cached_source(&paused_url, None, None, b"p.example\n")
+            .await
+            .unwrap();
+        updater
+            .sync_source_states(std::slice::from_ref(&active_url))
+            .await;
+        assert_eq!(updater.restore_cached_sources().await, 1);
+        let sources = updater.sources.lock().await;
+        assert!(sources[&active_url].loaded);
+        assert!(!sources[&paused_url].loaded);
+        drop(sources);
+
+        // Removing a source deletes its cached files.
+        assert!(updater.remove_source(&paused_url).await);
+        assert!(!updater.cache_paths(&paused_url).0.exists());
+        assert!(!updater.cache_paths(&paused_url).1.exists());
+
+        // Stale version write must not resurrect invalidated cache files.
+        let stale_version = updater.sources.lock().await[&active_url].version;
+        updater.invalidate_source(&active_url).await;
+        updater
+            .write_cached_source_if_current(
+                &active_url,
+                stale_version,
+                None,
+                None,
+                b"stale.example\n",
+            )
+            .await
+            .unwrap();
+        assert!(!updater.cache_paths(&active_url).0.exists());
+        assert!(!updater.cache_paths(&active_url).1.exists());
     }
 }
