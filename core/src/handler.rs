@@ -824,6 +824,7 @@ impl DnsHandler {
         request: &Request,
         name: &hickory_proto::rr::LowerName,
         query_type: RecordType,
+        dnssec_validation: bool,
         recursive_resolver_enabled: bool,
         encrypted_upstream_enabled: bool,
         encrypted_upstream_allow_plaintext_fallback: bool,
@@ -833,7 +834,6 @@ impl DnsHandler {
             .try_acquire()
             .map_err(|_| "upstream capacity exhausted".to_string())?;
         let name_owned = hickory_proto::rr::Name::from(name.clone());
-        let dnssec_validation = self.config.load().dnssec_validation;
         let dnssec_ok = request
             .edns
             .as_ref()
@@ -899,24 +899,26 @@ impl DnsHandler {
         }
 
         if let Some(msg) = iterative_resolved_msg {
+            let negative_ttl = authoritative_negative_ttl(&msg.authorities);
             let answer = UpstreamAnswer {
                 response_code: msg.metadata.response_code,
                 authenticated_data: dnssec_validation && msg.metadata.authentic_data,
-                negative_ttl: authoritative_negative_ttl(&msg.authorities),
-                answers: msg.answers.clone(),
-                authorities: msg.authorities.clone(),
-                additionals: msg.additionals.clone(),
+                negative_ttl,
+                answers: msg.answers,
+                authorities: msg.authorities,
+                additionals: msg.additionals,
             };
             return Ok((answer, "Recursive (Root Servers)".to_string()));
         }
         if let Some(msg) = doh_resolved_msg {
+            let negative_ttl = authoritative_negative_ttl(&msg.authorities);
             let answer = UpstreamAnswer {
                 response_code: msg.metadata.response_code,
                 authenticated_data: dnssec_validation && msg.metadata.authentic_data,
-                negative_ttl: authoritative_negative_ttl(&msg.authorities),
-                answers: msg.answers.clone(),
-                authorities: msg.authorities.clone(),
-                additionals: msg.additionals.clone(),
+                negative_ttl,
+                answers: msg.answers,
+                authorities: msg.authorities,
+                additionals: msg.additionals,
             };
             return Ok((
                 answer,
@@ -963,18 +965,23 @@ impl DnsHandler {
         answers: &[Record],
         bypass: bool,
         now: i64,
-    ) -> bool {
+    ) -> Option<bool> {
         if bypass {
-            return false;
+            return None;
         }
-        answers.iter().any(|record| {
+        if answers.iter().any(|record| {
             domain_policy(config, &self.updater, &record.name, now, false).blocked()
                 || matches!(&record.data, hickory_proto::rr::RData::CNAME(target)
                     if domain_policy(config, &self.updater, &target.0, now, false).blocked())
-        }) || (config.smart_ip_blocking && self.has_malicious_address(answers))
+        }) {
+            return Some(false);
+        }
+        let infrastructure_block = (config.smart_ip_blocking
+            && self.has_malicious_address(answers))
             || (config.auto_block_upstream_sinkholes
                 && self.discovery_resolver.is_none()
-                && answers.iter().any(is_sinkhole_record))
+                && answers.iter().any(is_sinkhole_record));
+        infrastructure_block.then_some(true)
     }
 
     async fn inspect_answer(
@@ -985,12 +992,7 @@ impl DnsHandler {
         now: i64,
         local_dns: &crate::local_dns::LocalDnsIndex,
     ) -> Result<(), ResponseCode> {
-        if self.answer_blocked(config, answers, bypass, now) {
-            let infrastructure_block = (config.smart_ip_blocking
-                && self.has_malicious_address(answers))
-                || (config.auto_block_upstream_sinkholes
-                    && self.discovery_resolver.is_none()
-                    && answers.iter().any(is_sinkhole_record));
+        if let Some(infrastructure_block) = self.answer_blocked(config, answers, bypass, now) {
             if infrastructure_block && let Some(first) = answers.first() {
                 self.persist_auto_deny(&first.name);
             }
@@ -1141,6 +1143,7 @@ impl DnsHandler {
                 key,
                 name,
                 key.qtype,
+                cfg.dnssec_validation,
                 recursive_resolver_enabled,
                 encrypted_upstream_enabled,
                 encrypted_upstream_allow_plaintext_fallback,
@@ -1185,6 +1188,7 @@ impl DnsHandler {
         key: &CacheKey,
         name: &hickory_proto::rr::LowerName,
         query_type: RecordType,
+        dnssec_validation: bool,
         recursive_resolver_enabled: bool,
         encrypted_upstream_enabled: bool,
         encrypted_upstream_allow_plaintext_fallback: bool,
@@ -1244,6 +1248,7 @@ impl DnsHandler {
                         request,
                         name,
                         query_type,
+                        dnssec_validation,
                         recursive_resolver_enabled,
                         encrypted_upstream_enabled,
                         encrypted_upstream_allow_plaintext_fallback,
@@ -1273,6 +1278,7 @@ impl DnsHandler {
         request: &Request,
         name: &hickory_proto::rr::LowerName,
         query_type: RecordType,
+        dnssec_validation: bool,
         recursive_resolver_enabled: bool,
         encrypted_upstream_enabled: bool,
         encrypted_upstream_allow_plaintext_fallback: bool,
@@ -1289,6 +1295,7 @@ impl DnsHandler {
                 request,
                 name,
                 query_type,
+                dnssec_validation,
                 recursive_resolver_enabled,
                 encrypted_upstream_enabled,
                 encrypted_upstream_allow_plaintext_fallback,
@@ -1357,20 +1364,21 @@ const PRIVATE_TLDS: &[&str] = &[
 /// look like a public domain -- at least two labels, not under a
 /// private-use TLD or `home.arpa`.
 fn is_auto_blockable(name: &hickory_proto::rr::Name) -> bool {
-    let labels: Vec<&[u8]> = name.iter().collect();
-    let Some(tld) = labels.last() else {
+    let mut second = None;
+    let mut last = None;
+    for label in name.iter() {
+        second = last;
+        last = Some(label);
+    }
+    let (Some(second), Some(tld)) = (second, last) else {
         return false;
     };
-    if labels.len() < 2 {
-        return false;
-    }
     if PRIVATE_TLDS
         .iter()
         .any(|private| tld.eq_ignore_ascii_case(private.as_bytes()))
     {
         return false;
     }
-    let second = labels[labels.len() - 2];
     !(tld.eq_ignore_ascii_case(b"arpa") && second.eq_ignore_ascii_case(b"home"))
 }
 
@@ -1620,10 +1628,7 @@ impl RequestHandler for DnsHandler {
 
         // Schedules precede static policies; stable MAC identity precedes IP.
         if device_blocking_enabled && !force_bypass {
-            let mac = self
-                .network_tracker
-                .find_device(&client_ip)
-                .and_then(|device| device.mac);
+            let mac = self.network_tracker.find_mac(&client_ip);
             match runtime_config.effective_device_policy(
                 client_ip,
                 mac.as_deref(),
@@ -2080,6 +2085,7 @@ impl RequestHandler for DnsHandler {
                 &key,
                 name,
                 query_type,
+                cfg.dnssec_validation,
                 recursive_resolver_enabled,
                 encrypted_upstream_enabled,
                 encrypted_upstream_allow_plaintext_fallback,
