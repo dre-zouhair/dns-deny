@@ -63,7 +63,6 @@ pub(crate) fn read() -> std::io::Result<HashMap<IpAddr, String>> {
             let length = match socket.recv(&mut bytes) {
                 Ok(n) => n,
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
-                    interrupted = true;
                     break;
                 }
                 Err(err) => return Err(err),
