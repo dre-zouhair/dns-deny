@@ -65,7 +65,8 @@ impl L1Cache {
         self.cache.invalidate(key);
     }
     pub fn invalidate_by_name(&self, name: &hickory_proto::rr::Name) {
-        let name = name.clone();
+        let mut name = name.clone();
+        name.set_fqdn(true);
         self.cache
             .invalidate_entries_if(move |key, _| key.name == name)
             .expect("invalidation enabled");
@@ -81,9 +82,10 @@ impl L1Cache {
         self.len() == 0
     }
     pub fn live_len(&self) -> usize {
+        let now = Instant::now();
         self.cache
             .iter()
-            .filter(|(_, value)| value.remaining_ttl(Instant::now()).is_some())
+            .filter(|(_, value)| value.remaining_ttl(now).is_some())
             .count()
     }
     fn reap_expired(&self) {
@@ -178,6 +180,17 @@ mod tests {
         // Expired entries must not be included in live utilisation.
         assert_eq!(cache.live_len(), 1);
         assert_eq!(cache.live_len(), 1);
+    }
+
+    #[test]
+    fn invalidate_by_name_normalizes_fqdn() {
+        let cache = L1Cache::new(100);
+        let fqdn_key = key("example.com.");
+        assert!(cache.insert(fqdn_key.clone(), response_with_ttl(300)));
+        let non_fqdn = Name::from_ascii("example.com").unwrap();
+        assert!(!non_fqdn.is_fqdn());
+        cache.invalidate_by_name(&non_fqdn);
+        assert!(cache.get(&fqdn_key).is_none());
     }
 
     #[test]

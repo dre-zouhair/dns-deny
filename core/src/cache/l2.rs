@@ -103,7 +103,8 @@ impl L2Cache {
     }
 
     pub fn invalidate_by_name(&self, name: &hickory_proto::rr::Name) {
-        let name = name.clone();
+        let mut name = name.clone();
+        name.set_fqdn(true);
         self.cache
             .invalidate_entries_if(move |k, _v| k.name == name)
             .expect("L2 cache enables invalidation closures");
@@ -185,6 +186,11 @@ mod tests {
         assert!(cache.get(&first).await.is_none());
         assert!(cache.get(&second).await.is_none());
         assert!(cache.get(&other).await.is_some());
+
+        let non_fqdn = Name::from_ascii("other.example").unwrap();
+        assert!(!non_fqdn.is_fqdn());
+        cache.invalidate_by_name(&non_fqdn);
+        assert!(cache.get(&other).await.is_none());
     }
 
     #[test]

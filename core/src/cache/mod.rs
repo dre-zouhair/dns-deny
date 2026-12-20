@@ -68,14 +68,13 @@ impl CachedResponse {
         additionals: Vec<Record>,
         negative_ttl_fallback: u32,
     ) -> Self {
-        let original_ttl = if response_code == ResponseCode::NXDomain || answers.is_empty() {
-            // Negative caching follows RFC 2308: use the lesser of the SOA RR
-            // TTL and its MINIMUM field, falling back only when no SOA exists.
-            authoritative_negative_ttl(&authorities).unwrap_or(negative_ttl_fallback)
-        } else {
-            // Authority/additional records must not shorten a live answer.
-            answers.iter().map(|record| record.ttl).min().unwrap_or(0)
-        };
+        let original_ttl = compute_original_ttl(
+            response_code,
+            &answers,
+            &authorities,
+            None,
+            negative_ttl_fallback,
+        );
 
         Self {
             response_code,
@@ -99,14 +98,13 @@ impl CachedResponse {
         negative_ttl_fallback: u32,
         authenticated_data: bool,
     ) -> Self {
-        let is_negative = response_code == ResponseCode::NXDomain || answers.is_empty();
-        let original_ttl = if is_negative {
-            negative_ttl
-                .or_else(|| authoritative_negative_ttl(&authorities))
-                .unwrap_or(negative_ttl_fallback)
-        } else {
-            answers.iter().map(|record| record.ttl).min().unwrap_or(0)
-        };
+        let original_ttl = compute_original_ttl(
+            response_code,
+            &answers,
+            &authorities,
+            negative_ttl,
+            negative_ttl_fallback,
+        );
 
         Self {
             response_code,
@@ -194,6 +192,46 @@ impl CachedResponse {
             response_code,
             ResponseCode::NoError | ResponseCode::NXDomain
         )
+    }
+}
+
+fn compute_original_ttl(
+    response_code: ResponseCode,
+    answers: &[Record],
+    authorities: &[Record],
+    negative_ttl: Option<u32>,
+    negative_ttl_fallback: u32,
+) -> u32 {
+    let min_answer_ttl = answers.iter().map(|record| record.ttl).min();
+    let has_soa = authorities
+        .iter()
+        .any(|record| record.record_type() == RecordType::SOA);
+    let has_ns = authorities
+        .iter()
+        .any(|record| record.record_type() == RecordType::NS);
+    let is_negative = response_code == ResponseCode::NXDomain
+        || (answers.is_empty() && (has_soa || !has_ns));
+
+    if is_negative {
+        let auth_ttl = authoritative_negative_ttl(authorities);
+        // RFC 2308: use the lesser of the SOA RR TTL and its MINIMUM field,
+        // falling back only when no SOA exists. Also bound any caller-supplied
+        // negative TTL by the SOA TTL when an SOA record is present.
+        let neg_ttl = match (negative_ttl, auth_ttl) {
+            (Some(provided), Some(soa)) => provided.min(soa),
+            (Some(provided), None) => provided,
+            (None, Some(soa)) => soa,
+            (None, None) => negative_ttl_fallback,
+        };
+        // A CNAME chain leading to NXDOMAIN must not outlive its shortest answer record.
+        min_answer_ttl.map_or(neg_ttl, |ans| neg_ttl.min(ans))
+    } else if answers.is_empty() {
+        // Empty NoError with NS referral and no SOA is not a negative response;
+        // do not cache it under the negative fallback TTL.
+        0
+    } else {
+        // Authority/additional records must not shorten a live answer.
+        min_answer_ttl.unwrap_or(0)
     }
 }
 
@@ -351,6 +389,126 @@ mod tests {
         // No SOA record uses the configured fallback.
         let resp = CachedResponse::new(ResponseCode::NXDomain, vec![], vec![], vec![], 60);
         assert_eq!(resp.original_ttl, 60);
+    }
+
+    #[test]
+    fn test_negative_ttl_clamped_by_shorter_answer_and_soa_rr_ttl() {
+        let cname = Record::from_rdata(
+            Name::from_ascii("alias.example.").unwrap(),
+            15,
+            RData::CNAME(hickory_proto::rr::rdata::CNAME(
+                Name::from_ascii("missing.example.").unwrap(),
+            )),
+        );
+        let soa = Record::from_rdata(
+            Name::from_ascii("example.").unwrap(),
+            300,
+            RData::SOA(hickory_proto::rr::rdata::SOA::new(
+                Name::root(),
+                Name::root(),
+                1,
+                2,
+                3,
+                4,
+                120,
+            )),
+        );
+        let resp = CachedResponse::new(
+            ResponseCode::NXDomain,
+            vec![cname.clone()],
+            vec![soa.clone()],
+            vec![],
+            60,
+        );
+        assert_eq!(resp.original_ttl, 15);
+
+        // Caller-provided negative TTL cannot exceed SOA RR TTL / minimum.
+        let short_soa = Record::from_rdata(
+            Name::from_ascii("example.").unwrap(),
+            20,
+            RData::SOA(hickory_proto::rr::rdata::SOA::new(
+                Name::root(),
+                Name::root(),
+                1,
+                2,
+                3,
+                4,
+                120,
+            )),
+        );
+        let resp = CachedResponse::new_with_negative_ttl(
+            ResponseCode::NXDomain,
+            vec![],
+            vec![short_soa],
+            vec![],
+            Some(90),
+            60,
+            false,
+        );
+        assert_eq!(resp.original_ttl, 20);
+
+        // Caller-provided negative TTL with non-empty answers is also clamped.
+        let resp = CachedResponse::new_with_negative_ttl(
+            ResponseCode::NXDomain,
+            vec![cname],
+            vec![soa],
+            vec![],
+            Some(90),
+            60,
+            false,
+        );
+        assert_eq!(resp.original_ttl, 15);
+    }
+
+    #[test]
+    fn test_empty_noerror_referral_not_cached_as_negative() {
+        let ns = Record::from_rdata(
+            Name::from_ascii("sub.example.").unwrap(),
+            3600,
+            RData::NS(hickory_proto::rr::rdata::NS(
+                Name::from_ascii("ns1.sub.example.").unwrap(),
+            )),
+        );
+        let referral = CachedResponse::new(
+            ResponseCode::NoError,
+            vec![],
+            vec![ns.clone()],
+            vec![],
+            60,
+        );
+        assert_eq!(referral.original_ttl, 0);
+
+        let referral_with_provided = CachedResponse::new_with_negative_ttl(
+            ResponseCode::NoError,
+            vec![],
+            vec![ns.clone()],
+            vec![],
+            Some(120),
+            60,
+            false,
+        );
+        assert_eq!(referral_with_provided.original_ttl, 0);
+
+        // Empty NoError with SOA IS a negative (NODATA) response.
+        let soa = Record::from_rdata(
+            Name::from_ascii("example.").unwrap(),
+            45,
+            RData::SOA(hickory_proto::rr::rdata::SOA::new(
+                Name::root(),
+                Name::root(),
+                1,
+                2,
+                3,
+                4,
+                90,
+            )),
+        );
+        let nodata = CachedResponse::new(ResponseCode::NoError, vec![], vec![ns, soa], vec![], 60);
+        assert_eq!(nodata.original_ttl, 45);
+
+        // Empty NoError with neither NS nor SOA still uses negative fallback.
+        let empty = CachedResponse::new(ResponseCode::NoError, vec![], vec![], vec![], 60);
+        assert_eq!(empty.original_ttl, 60);
     }
 
     #[test]
