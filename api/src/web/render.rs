@@ -408,15 +408,21 @@ pub(super) async fn section_revealing(
             context["sources"] = json!(config.blocklist_urls);
         }
         ("services", "apps") => {
+            let q_lower = fields.get("q").to_lowercase();
             context["services"] = serialize(
                 get_blocked_services(State(state.clone()))
                     .await
                     .0
                     .into_iter()
                     .filter(|service| {
-                        format!("{} {}", service.name, service.description)
-                            .to_lowercase()
-                            .contains(&fields.get("q").to_lowercase())
+                        q_lower.is_empty()
+                            || service.name.to_lowercase().contains(&q_lower)
+                            || service.description.to_lowercase().contains(&q_lower)
+                            || service.wildcards.as_deref().is_some_and(|wildcards| {
+                                wildcards
+                                    .iter()
+                                    .any(|wildcard| wildcard.to_lowercase().contains(&q_lower))
+                            })
                     })
                     .collect::<Vec<_>>(),
             )?;
@@ -467,11 +473,12 @@ pub(super) async fn section_revealing(
                 .await
                 .map_err(api_error)?
                 .0;
+            let q_lower = fields.get("q").to_lowercase();
             context["total"] = json!(data.count);
             context["ips"] = json!(
                 data.ips
                     .into_iter()
-                    .filter(|ip| ip.contains(fields.get("q")))
+                    .filter(|ip| ip.to_lowercase().contains(&q_lower))
                     .collect::<Vec<_>>()
             );
         }
@@ -485,6 +492,9 @@ pub(super) async fn section_revealing(
         ("network", "devices") => {
             let runtime = state.config.load_runtime();
             let now = core_dns::config::now_epoch();
+            let local_now = chrono::Local::now();
+            let global_paused = config.is_paused(&core_dns::config::PauseScope::Global, now);
+            let q_lower = fields.get("q").to_lowercase();
             let format_until = |until| {
                 chrono::DateTime::from_timestamp(until, 0)
                     .map(|date| date.format("%Y-%m-%d %H:%M:%S UTC").to_string())
@@ -499,61 +509,56 @@ pub(super) async fn section_revealing(
                     .map(|(id, until)| json!({"id":id, "until":format_until(until)}))
                     .collect::<Vec<_>>()
             );
+            let mut alias_map: HashMap<String, (usize, &str)> =
+                HashMap::with_capacity(config.client_aliases.len());
+            for (index, alias) in config.client_aliases.iter().enumerate() {
+                alias_map
+                    .entry(core_dns::config::normalize_device_identifier(
+                        &alias.identifier,
+                    ))
+                    .or_insert((index, alias.name.as_str()));
+            }
             let devices = state.network_tracker.get_devices().await;
-            let mut rows = Vec::new();
+            let mut rows = Vec::with_capacity(devices.len());
             for device in devices {
                 let ip = device.ip.to_string();
                 let mac = device.mac.unwrap_or_default();
-                let lookup = |identifier: &str| {
-                    config
-                        .device_policies
-                        .iter()
-                        .find(|(key, _)| {
-                            core_dns::config::normalize_device_identifier(key)
-                                == core_dns::config::normalize_device_identifier(identifier)
-                        })
-                        .map(|(_, value)| value.clone())
-                };
-                let policy = lookup(&mac)
-                    .or_else(|| lookup(&ip))
-                    .unwrap_or_else(|| "default".into());
-                let alias = config
-                    .client_aliases
-                    .iter()
-                    .find(|alias| {
-                        core_dns::config::normalize_device_identifier(&alias.identifier) == ip
-                            || (!mac.is_empty()
-                                && core_dns::config::normalize_device_identifier(&alias.identifier)
-                                    == core_dns::config::normalize_device_identifier(&mac))
-                    })
-                    .map(|alias| alias.name.clone())
-                    .unwrap_or_default();
-                if format!("{ip} {mac} {alias}")
-                    .to_lowercase()
-                    .contains(&fields.get("q").to_lowercase())
-                {
-                    let normalized_mac = core_dns::config::normalize_device_identifier(&mac);
-                    let pause = runtime.device_pause(
-                        &ip,
-                        (!mac.is_empty()).then_some(normalized_mac.as_str()),
-                        now,
-                    );
-                    let pause_id = pause.map(|(id, _)| id.to_owned()).unwrap_or_else(|| {
-                        if mac.is_empty() {
-                            ip.clone()
+                let normalized_mac = (!mac.is_empty())
+                    .then(|| core_dns::config::normalize_device_identifier(&mac));
+                let policy = normalized_mac
+                    .as_deref()
+                    .and_then(|id| runtime.device_policy(id))
+                    .or_else(|| runtime.device_policy(&ip))
+                    .unwrap_or("default");
+                let alias = match (
+                    alias_map.get(&ip),
+                    normalized_mac.as_deref().and_then(|id| alias_map.get(id)),
+                ) {
+                    (Some((i, a)), Some((j, b))) => {
+                        if i <= j {
+                            *a
                         } else {
-                            normalized_mac.clone()
+                            *b
                         }
+                    }
+                    (Some((_, a)), None) | (None, Some((_, a))) => *a,
+                    (None, None) => "",
+                };
+                if q_lower.is_empty()
+                    || ip.to_lowercase().contains(&q_lower)
+                    || mac.to_lowercase().contains(&q_lower)
+                    || alias.to_lowercase().contains(&q_lower)
+                {
+                    let pause = runtime.device_pause(&ip, normalized_mac.as_deref(), now);
+                    let pause_id = pause.map(|(id, _)| id.to_owned()).unwrap_or_else(|| {
+                        normalized_mac.clone().unwrap_or_else(|| ip.clone())
                     });
                     let effective = runtime.effective_device_policy(
                         device.ip,
                         (!mac.is_empty()).then_some(mac.as_str()),
-                        chrono::Local::now(),
+                        local_now,
                     );
-                    let policy_status = if config.is_paused(
-                        &core_dns::config::PauseScope::Global,
-                        core_dns::config::now_epoch(),
-                    ) {
+                    let policy_status = if global_paused {
                         "Protection paused"
                     } else if !config.device_blocking_enabled {
                         "Device policies disabled"
