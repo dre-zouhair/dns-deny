@@ -10,6 +10,7 @@ pub struct CacheKey {
     pub name: Name,
     pub qtype: RecordType,
     pub qclass: DNSClass,
+    pub dnssec_ok: bool,
 }
 
 pub type ResponseSections = (Vec<Record>, Vec<Record>, Vec<Record>);
@@ -271,6 +272,7 @@ mod tests {
             name: Name::root(),
             qtype: RecordType::A,
             qclass: DNSClass::IN,
+            dnssec_ok: false,
         };
         let l1 = L1Cache::new(10);
         let l2 = L2Cache::new(1024 * 1024);
@@ -555,12 +557,28 @@ mod tests {
         assert!(CachedResponse::is_cacheable(ResponseCode::NXDomain));
     }
 
+    #[test]
+    fn cache_key_separates_dnssec_ok_bit() {
+        let do_false = CacheKey {
+            name: Name::root(),
+            qtype: RecordType::A,
+            qclass: DNSClass::IN,
+            dnssec_ok: false,
+        };
+        let do_true = CacheKey {
+            dnssec_ok: true,
+            ..do_false.clone()
+        };
+        assert_ne!(do_false, do_true);
+    }
+
     #[tokio::test]
     async fn test_l1_l2_caches() {
         let key = CacheKey {
             name: Name::root(),
             qtype: RecordType::A,
             qclass: DNSClass::IN,
+            dnssec_ok: false,
         };
 
         let l1 = L1Cache::new(2);
@@ -583,11 +601,13 @@ mod tests {
             name: Name::root(),
             qtype: RecordType::AAAA,
             qclass: DNSClass::IN,
+            dnssec_ok: false,
         };
         let key3 = CacheKey {
             name: Name::root(),
             qtype: RecordType::MX,
             qclass: DNSClass::IN,
+            dnssec_ok: false,
         };
         assert!(l1.insert(key2, resp.clone()));
         assert!(l1.insert(key3, resp));

@@ -178,6 +178,7 @@ mod tests {
             name: Name::root(),
             qtype: RecordType::A,
             qclass: DNSClass::IN,
+            dnssec_ok: false,
         }
     }
 

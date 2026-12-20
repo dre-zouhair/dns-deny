@@ -44,6 +44,7 @@ mod tests {
             name: Name::root(),
             qtype: RecordType::A,
             qclass: DNSClass::IN,
+            dnssec_ok: false,
         }
     }
 
@@ -169,7 +170,7 @@ mod tests {
 
         let mut lookup = Lookup::new_with_max_ttl(query.clone(), [secure]);
         lookup.extend_additionals([bogus_additional]);
-        let ans = standard_lookup_answer(Ok(lookup), true).unwrap();
+        let ans = standard_lookup_answer(Ok(lookup), true, false).unwrap();
         assert!(ans.authenticated_data);
         assert!(ans.additionals.is_empty());
 
@@ -181,7 +182,7 @@ mod tests {
         );
         let mut forged = Lookup::new_with_max_ttl(query, [unverified]);
         forged.extend_authorities([]);
-        assert!(standard_lookup_answer(Ok(forged), true).is_err());
+        assert!(standard_lookup_answer(Ok(forged), true, false).is_err());
 
         // When validation is disabled, unverified answers pass with AD cleared.
         let unverified = Record::from_rdata(
@@ -193,9 +194,44 @@ mod tests {
             Query::query(Name::from_ascii("example.com.").unwrap(), RecordType::A),
             [unverified],
         );
-        let ans = standard_lookup_answer(Ok(lookup), false).unwrap();
+        let ans = standard_lookup_answer(Ok(lookup), false, false).unwrap();
         assert!(!ans.authenticated_data);
         assert_eq!(ans.answers.len(), 1);
+    }
+
+    #[test]
+    fn standard_lookup_strips_dnssec_records_when_do_is_zero() {
+        use hickory_proto::dnssec::rdata::{DNSSECRData, NSEC};
+        use hickory_proto::op::Query;
+        use hickory_proto::rr::RData;
+        use hickory_proto::rr::rdata::A;
+        use hickory_resolver::lookup::Lookup;
+
+        let name = Name::from_ascii("example.com.").unwrap();
+        let query = Query::query(name.clone(), RecordType::A);
+        let a = Record::from_rdata(name.clone(), 60, RData::A(A::new(192, 0, 2, 1)));
+        let nsec = Record::from_rdata(
+            name.clone(),
+            60,
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(name, [RecordType::A]))),
+        );
+
+        let stripped = standard_lookup_answer(
+            Ok(Lookup::new_with_max_ttl(query.clone(), [a.clone(), nsec.clone()])),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(stripped.answers.len(), 1);
+        assert_eq!(stripped.answers[0].record_type(), RecordType::A);
+
+        let kept = standard_lookup_answer(
+            Ok(Lookup::new_with_max_ttl(query, [a, nsec])),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(kept.answers.len(), 2);
     }
 
     #[test]
@@ -224,6 +260,7 @@ mod tests {
         no_records.soa = Some(Box::new(soa));
         let ans = standard_lookup_answer(
             Err(NetError::Dns(DnsError::NoRecordsFound(no_records))),
+            false,
             false,
         )
         .unwrap();
@@ -693,20 +730,17 @@ impl DnsHandler {
             .map_err(|_| "upstream capacity exhausted".to_string())?;
         let name_owned = hickory_proto::rr::Name::from(name.clone());
         let dnssec_validation = self.config.load().dnssec_validation;
+        let dnssec_ok = request
+            .edns
+            .as_ref()
+            .is_some_and(|edns| edns.flags().dnssec_ok);
         let mut iterative_resolved_msg = None;
         if recursive_resolver_enabled {
             let Some(recursive_resolver) = &self.recursive_resolver else {
                 return Err("Recursive mode has no live resolver".into());
             };
             match recursive_resolver
-                .resolve(
-                    &name_owned,
-                    query_type,
-                    request
-                        .edns
-                        .as_ref()
-                        .is_some_and(|edns| edns.flags().dnssec_ok),
-                )
+                .resolve(&name_owned, query_type, dnssec_ok)
                 .await
             {
                 Ok(msg) => {
@@ -793,7 +827,7 @@ impl DnsHandler {
         }
 
         let result = self.resolver.lookup(name.clone(), query_type).await;
-        standard_lookup_answer(result, dnssec_validation)
+        standard_lookup_answer(result, dnssec_validation, dnssec_ok)
             .map(|answer| (answer, "Standard Upstreams".to_string()))
     }
 
@@ -1082,6 +1116,7 @@ fn is_auto_blockable(name: &hickory_proto::rr::Name) -> bool {
 fn standard_lookup_answer(
     result: Result<hickory_resolver::lookup::Lookup, NetError>,
     dnssec_validation: bool,
+    dnssec_ok: bool,
 ) -> Result<UpstreamAnswer, String> {
     match result {
         Ok(lookup) => {
@@ -1091,7 +1126,8 @@ fn standard_lookup_answer(
                     .map_err(|e| format!("DNSSEC validation failed: {e}"))?
             } else {
                 message
-            };
+            }
+            .maybe_strip_dnssec_records(dnssec_ok);
             Ok(UpstreamAnswer {
                 response_code: message.metadata.response_code,
                 authenticated_data: dnssec_validation && message.metadata.authentic_data,
@@ -1105,11 +1141,13 @@ fn standard_lookup_answer(
         // and SOA for negative caching; only resolution failures become SERVFAIL.
         Err(NetError::Dns(DnsError::NoRecordsFound(no_records))) => {
             let provided_negative_ttl = no_records.negative_ttl;
+            let query_type = no_records.query.query_type();
             if dnssec_validation {
                 let message = crate::dnssec::validated_message(Err(NetError::Dns(
                     DnsError::NoRecordsFound(no_records),
                 )))
-                .map_err(|e| format!("DNSSEC validation failed: {e}"))?;
+                .map_err(|e| format!("DNSSEC validation failed: {e}"))?
+                .maybe_strip_dnssec_records(dnssec_ok);
                 Ok(UpstreamAnswer {
                     response_code: message.metadata.response_code,
                     authenticated_data: message.metadata.authentic_data,
@@ -1133,6 +1171,12 @@ fn standard_lookup_answer(
                     }) {
                         authorities.push(soa_record);
                     }
+                }
+                if !dnssec_ok {
+                    authorities.retain(|record| {
+                        let rt = record.record_type();
+                        rt == query_type || !rt.is_dnssec()
+                    });
                 }
                 Ok(UpstreamAnswer {
                     response_code: no_records.response_code,
@@ -1289,10 +1333,15 @@ impl RequestHandler for DnsHandler {
         let query_type = request_info.query.query_type();
 
         let original_query = request_info.query.original();
+        let dnssec_ok = request
+            .edns
+            .as_ref()
+            .is_some_and(|edns| edns.flags().dnssec_ok);
         let key = CacheKey {
             name: original_query.name().clone(),
             qtype: original_query.query_type(),
             qclass: original_query.query_class(),
+            dnssec_ok,
         };
 
         let policy = domain_policy(cfg, &self.updater, &key.name, now_epoch, force_bypass);
@@ -1591,6 +1640,7 @@ impl RequestHandler for DnsHandler {
                 );
                 return info;
             }
+            self.l1_cache.remove(&key);
         }
 
         if let Some(cached) = self.l2_cache.get(&key).await {
@@ -1634,6 +1684,7 @@ impl RequestHandler for DnsHandler {
                 );
                 return info;
             }
+            self.l2_cache.remove(&key).await;
         }
 
         debug!(
@@ -1669,10 +1720,21 @@ impl RequestHandler for DnsHandler {
                 });
                 // A prior leader may have populated the cache after our first lookup.
                 let cached = match self.l1_cache.get(&key) {
-                    Some(value) => Some(value),
+                    Some(value) if value.sections_at(Instant::now()).is_some() => Some(value),
+                    Some(_) => {
+                        self.l1_cache.remove(&key);
+                        self.l2_cache.get(&key).await
+                    }
                     None => self.l2_cache.get(&key).await,
-                }
-                .filter(|value| value.remaining_ttl(Instant::now()).is_some());
+                };
+                let cached = match cached {
+                    Some(value) if value.sections_at(Instant::now()).is_some() => Some(value),
+                    Some(_) => {
+                        self.l2_cache.remove(&key).await;
+                        None
+                    }
+                    None => None,
+                };
                 let result = if let Some(answer) = cached {
                     Ok(Arc::new(ResolvedUpstream {
                         answer,

@@ -68,6 +68,7 @@ fn cache_probe() {
             name: Name::from_ascii("probe.example.").unwrap(),
             qtype: RecordType::TXT,
             qclass: DNSClass::IN,
+            dnssec_ok: false,
         };
         let answers = (0..count)
             .map(|_| {

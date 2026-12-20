@@ -122,6 +122,7 @@ mod tests {
             name: Name::from_ascii(label).unwrap(),
             qtype: RecordType::A,
             qclass: DNSClass::IN,
+            dnssec_ok: false,
         }
     }
 
