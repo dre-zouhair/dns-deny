@@ -3,8 +3,8 @@
 {{ f.feedback() }}
 {% if section in ['allow','deny','regex-allow','regex-deny'] %}
 <div class="card"><h2 class="card-title">{{ title }} ({{ total }})</h2>
-{{ f.search('lists', section, 'regex' if 'regex' in section else 'allowdeny', 'Search rules…') }}
-{% call f.form('add-' ~ section, 'lists', section, true) %}<div class="ui-form-row">{{ f.input('pattern', 'New pattern', form.pattern|default('')) }}{{ f.submit('Add Rule', 'add') }}</div>{% endcall %}
+{{ f.search('lists', section, 'regex' if 'regex' in section else 'allowdeny', 'Search ' ~ (title|lower) ~ '…') }}
+{% call f.form('add-' ~ section, 'lists', section, true) %}<div class="ui-form-row">{{ f.input('pattern', 'New pattern', form.pattern|default('') if form_id == 'add-' ~ section else '') }}{{ f.submit('Add Rule', 'add') }}</div>{% endcall %}
 <div class="table-container"><table class="table"><thead><tr><th>Pattern</th><th class="table-actions">Action</th></tr></thead><tbody>
 {% for pattern in entries %}<tr><td>{{ f.copy(pattern) }}</td><td class="table-actions">{% call f.form('delete-' ~ section ~ '-' ~ loop.index, 'lists', section, false, 'Delete this rule?') %}<input name="pattern" type="hidden" value="{{ pattern }}">{{ f.submit('Delete', 'delete', 'ghost') }}{% endcall %}</td></tr>{% else %}<tr><td class="rules-empty" colspan="2">{% if total %}No matches{% else %}No entries yet{% endif %}</td></tr>{% endfor %}
 </tbody></table></div></div>

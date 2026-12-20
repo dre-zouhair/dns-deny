@@ -4,7 +4,7 @@
 <div class="card"><h2 class="card-title">Encrypted Upstreams (DoH)</h2>
 {% call f.form('doh-form','doh','encrypted',true) %}
 <input type="hidden" name="_doh_present" value="1">
-<label class="form-group"><span><input name="enabled" type="checkbox" {% if enabled %}checked{% endif %}> Enable Encrypted Upstream DNS</span></label>
+<label><input name="enabled" type="checkbox" {% if enabled %}checked{% endif %}> Enable Encrypted Upstream DNS</label>
 {{ f.input('active_url','Active DoH Endpoint URL',active_url,'url') }}
 <div class="ui-form-row">{{ f.submit('Save Changes') }}</div>
 <div class="ui-form-row"><label class="form-group">Preset<select class="input" name="target">{% for url,label in [('https://cloudflare-dns.com/dns-query','Cloudflare'),('https://dns.google/dns-query','Google'),('https://dns.quad9.net/dns-query','Quad9')] %}<option value="{{ url }}">{{ label }}</option>{% endfor %}</select></label><button class="btn btn-secondary" type="submit" name="intent" value="preset" formnovalidate>Use Preset</button></div>

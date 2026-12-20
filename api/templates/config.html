@@ -6,7 +6,7 @@
 {% call f.form('upstreams-form','config' if section == 'main' else 'doh',section,true) %}
 <div class="ui-form-row">{{ f.submit('Save Configuration' if section == 'main' else 'Save Upstreams') }}{{ f.submit('Reset Changes','reset','ghost') }}</div>
 <input type="hidden" name="_upstreams_present" value="1"><input type="hidden" name="editor_page" value="{{ editor_page }}">
-{% if section == 'main' %}<label class="form-group"><span><input type="checkbox" name="recursive_resolver_enabled" {% if recursive %}checked{% endif %}> Enable Recursive Resolver (iterative resolution from root anchors)</span></label>{% endif %}
+{% if section == 'main' %}<label><input type="checkbox" name="recursive_resolver_enabled" {% if recursive %}checked{% endif %}> Enable Recursive Resolver (iterative resolution from root anchors)</label>{% endif %}
 <div id="upstreams-list">{% for upstream in upstreams %}<div class="upstream-row" {% if (loop.index0 // 4) + 1 != editor_page %}hidden{% endif %}>
 <input name="address" class="input mono-cell" value="{{ upstream.address }}" placeholder="IP Address:Port" aria-label="Upstream {{ loop.index }} address">
 <select name="protocol" class="input" aria-label="Upstream {{ loop.index }} protocol">{% for protocol in ['udp','tcp','dot','doh'] %}<option {% if upstream.protocol == protocol %}selected{% endif %}>{{ protocol }}</option>{% endfor %}</select>
@@ -17,7 +17,7 @@
 <div class="ui-form-row">{{ f.submit('+ Add Upstream','add','secondary') }}{% if pages > 1 %}{% if editor_page > 1 %}{{ f.submit('Previous','previous','ghost') }}{% endif %}<span>Page {{ editor_page }} of {{ pages }}</span>{% if editor_page < pages %}{{ f.submit('Next','next','ghost') }}{% endif %}{% endif %}</div>
 {% endcall %}</div>
 {% elif section == 'pause' %}
-<div class="card"><h2 class="card-title">Protection Pause Default Duration</h2>{% call f.form('pause-form','config','pause',true) %}<div class="ui-form-row">{{ f.input('seconds','Duration (seconds)',seconds,'number') }}{{ f.submit('Save Pause Duration') }}</div>{% endcall %}</div>
+<div class="card"><h2 class="card-title">Protection Pause Default Duration</h2>{% call f.form('pause-form','config','pause',true) %}<div class="ui-form-row"><label class="form-group">Duration (seconds)<input class="input" name="seconds" type="number" min="1" step="1" value="{{ seconds }}" required></label>{{ f.submit('Save Pause Duration') }}</div>{% endcall %}</div>
 {% elif section == 'cache' %}
 <div class="card"><h2 class="card-title">Cache Invalidation & Maintenance</h2><div class="ui-card-grid">{% for label,entries in [('L1 In-Memory Cache',stats.l1_entries),('L2 Response Cache',stats.l2_entries),('Filter Verdict Cache',stats.filter_cache_entries)] %}<div class="cache-metric"><h3>{{ label }}</h3><strong class="stat-value">{{ entries|number }}</strong><p>entries</p></div>{% endfor %}</div>{% call f.form('cache-form','config','cache',false,'Purge the response and filter caches? Cached queries will need to resolve again.') %}{{ f.submit('Invalidate Caches') }}{% endcall %}</div>
 {% elif section == 'startup' %}
