@@ -2,7 +2,7 @@
 <section id="section-doh-encrypted" class="ui-section">
 {{ f.feedback() }}
 <div class="card"><h2 class="card-title">Encrypted Upstreams (DoH)</h2>
-{% call f.form('doh-form','doh','encrypted',true) %}
+{% call f.form('doh-form','doh','encrypted',true,'',true) %}
 <input type="hidden" name="_doh_present" value="1">
 <label><input name="enabled" type="checkbox" {% if enabled %}checked{% endif %}> Enable Encrypted Upstream DNS</label>
 {{ f.input('active_url','Active DoH Endpoint URL',active_url,'url') }}

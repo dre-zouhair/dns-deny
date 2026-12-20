@@ -1,5 +1,6 @@
-{% macro form(id, page, section, preserve=false, confirm='') %}
+{% macro form(id, page, section, preserve=false, confirm='', novalidate=false) %}
 <form id="{{ id }}" method="post" action="/ui/action/{{ page }}/{{ section }}"
+  {% if novalidate %}novalidate{% endif %}
   {% if preserve %}data-ignore-morph{% endif %}
   data-indicator="busy_{{ id|replace('-', '_') }}"
   data-attr:aria-busy="String($busy_{{ id|replace('-', '_') }})"
