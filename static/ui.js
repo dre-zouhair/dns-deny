@@ -19,8 +19,9 @@ document.addEventListener('DOMContentLoaded', syncThemeControls);
 const copyFeedbackState = new WeakMap();
 const failedFetchElements = new WeakSet();
 
-function isBackgroundPoll(el) {
+function isPassiveElement(el) {
   if (!(el instanceof Element)) return false;
+  if (el.hasAttribute('data-query-stream')) return true;
   for (const attr of el.attributes) {
     if (attr.name === 'data-on-interval' || attr.name.startsWith('data-on-interval__')) {
       return true;
@@ -122,7 +123,7 @@ document.addEventListener('datastar-fetch', event => {
   const el = event.detail?.el instanceof Element
     ? event.detail.el
     : (event.target instanceof Element ? event.target : null);
-  if (isBackgroundPoll(el)) return;
+  if (isPassiveElement(el)) return;
   const message = document.getElementById('ui-error');
   if (type === 'started') {
     if (el) failedFetchElements.delete(el);
