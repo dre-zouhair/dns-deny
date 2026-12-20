@@ -75,18 +75,44 @@ struct ApiRateLimiterState {
     login_hits: HashMap<IpAddr, Vec<Instant>>,
 }
 
+const RATE_LIMITER_MAX_IPS: usize = 4096;
+
+fn evict_stale_and_cap(
+    map: &mut HashMap<IpAddr, Vec<Instant>>,
+    ip: IpAddr,
+    now: Instant,
+    window: Duration,
+    cap: usize,
+) {
+    if !map.contains_key(&ip) && map.len() >= cap {
+        map.retain(|_, hits| {
+            hits.retain(|&t| now.duration_since(t) < window);
+            !hits.is_empty()
+        });
+        while !map.contains_key(&ip) && map.len() >= cap {
+            let oldest = map
+                .iter()
+                .min_by_key(|(_, hits)| hits.last().copied().unwrap_or(now))
+                .map(|(&key, _)| key);
+            if let Some(key) = oldest {
+                map.remove(&key);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 impl ApiRateLimiterState {
     fn login_allowed(&mut self, ip: IpAddr) -> bool {
         let now = Instant::now();
-        if self.login_hits.len() >= 4096 {
-            self.login_hits.retain(|_, hits| {
-                hits.retain(|time| now.duration_since(*time) < Duration::from_secs(60));
-                !hits.is_empty()
-            });
-            if !self.login_hits.contains_key(&ip) && self.login_hits.len() >= 4096 {
-                return false;
-            }
-        }
+        evict_stale_and_cap(
+            &mut self.login_hits,
+            ip,
+            now,
+            Duration::from_secs(60),
+            RATE_LIMITER_MAX_IPS,
+        );
         let hits = self.login_hits.entry(ip).or_default();
         hits.retain(|time| now.duration_since(*time) < Duration::from_secs(60));
         if hits.len() >= 10 {
@@ -100,13 +126,15 @@ impl ApiRateLimiterState {
         let ip = addr.ip();
         let now = Instant::now();
 
-        // Evict inactive clients so the limiter cannot grow indefinitely.
-        if self.hits.len() > 4096 {
-            self.hits.retain(|_, timestamps| {
-                timestamps.retain(|&t| now.duration_since(t) < Duration::from_secs(1));
-                !timestamps.is_empty()
-            });
-        }
+        // Evict inactive clients (and oldest entries when saturated) so the
+        // limiter cannot grow indefinitely even inside a single second.
+        evict_stale_and_cap(
+            &mut self.hits,
+            ip,
+            now,
+            Duration::from_secs(1),
+            RATE_LIMITER_MAX_IPS,
+        );
 
         let timestamps = self.hits.entry(ip).or_default();
 
@@ -4261,6 +4289,41 @@ fn resolve_upstream_socket_addr(address: &str, protocol: &str) -> Option<SocketA
         parsed.ip,
         parsed.port.unwrap_or(default_port),
     ))
+}
+
+#[cfg(test)]
+mod rate_limiter_tests {
+    use super::{ApiRateLimiterState, RATE_LIMITER_MAX_IPS};
+    use std::collections::HashMap;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    fn ip_for(index: usize) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(
+            10,
+            ((index >> 16) & 0xff) as u8,
+            ((index >> 8) & 0xff) as u8,
+            (index & 0xff) as u8,
+        ))
+    }
+
+    #[test]
+    fn rate_limiter_evicts_oldest_instead_of_growing_or_failing_closed() {
+        let mut limiter = ApiRateLimiterState {
+            hits: HashMap::new(),
+            qps_limit: 5,
+            login_hits: HashMap::new(),
+        };
+        for index in 0..(RATE_LIMITER_MAX_IPS + 50) {
+            let ip = ip_for(index);
+            assert!(limiter.is_allowed(SocketAddr::new(ip, 1234)));
+            assert!(limiter.login_allowed(ip));
+        }
+        assert!(limiter.hits.len() <= RATE_LIMITER_MAX_IPS);
+        assert!(limiter.login_hits.len() <= RATE_LIMITER_MAX_IPS);
+        assert!(limiter.login_allowed(ip_for(RATE_LIMITER_MAX_IPS + 100)));
+        assert!(limiter.hits.len() <= RATE_LIMITER_MAX_IPS);
+        assert!(limiter.login_hits.len() <= RATE_LIMITER_MAX_IPS);
+    }
 }
 
 #[cfg(test)]
