@@ -273,6 +273,9 @@ fn initialize_database(db_path: &Path) -> Result<(), rusqlite::Error> {
     let conn = Connection::open(db_path)?;
     apply_pragmas(&conn)?;
     stats::create_schema(&conn)?;
+    // Anchor rollup_start_ms synchronously before worker or backfill tasks
+    // start so live flushes are never older than the backfill cutoff.
+    stats::ensure_rollup_start(&conn, now_epoch_ms())?;
     migrate_legacy_tables(&conn)?;
     migrate_partition_indexes(&conn)
 }
@@ -669,6 +672,57 @@ mod tests {
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))
             .unwrap();
         assert_eq!(mode.to_lowercase(), "wal");
+    }
+
+    #[test]
+    fn test_initialize_database_records_rollup_start_before_live_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rollup_race.db");
+
+        initialize_database(&db_path).unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        let first_start: i64 = conn
+            .query_row(
+                "SELECT value FROM stats_meta WHERE key = 'rollup_start_ms'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(conn);
+
+        // A live flush occurring before backfill runs must not be double-counted.
+        let mut conn = Connection::open(&db_path).unwrap();
+        let mut live_batch = vec![sample_entry("live-before-backfill.com")];
+        // Ensure timestamp is strictly >= rollup_start_ms even on fast clocks.
+        live_batch[0].timestamp =
+            SystemTime::UNIX_EPOCH + Duration::from_millis((first_start + 10) as u64);
+        flush_batch(&mut live_batch, &mut conn).unwrap();
+        drop(conn);
+
+        // Re-initializing must preserve the original rollup_start_ms.
+        std::thread::sleep(Duration::from_millis(20));
+        initialize_database(&db_path).unwrap();
+
+        let later = now_epoch_ms() + 1_000;
+        let processed = stats::backfill(&db_path, later).unwrap();
+        assert_eq!(processed, 1);
+
+        let conn = Connection::open(&db_path).unwrap();
+        let persisted_start: i64 = conn
+            .query_row(
+                "SELECT value FROM stats_meta WHERE key = 'rollup_start_ms'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(persisted_start, first_start);
+
+        let totals = stats::totals(&conn, stats::Window::All, later).unwrap();
+        assert_eq!(
+            totals.total, 1,
+            "live entry flushed before backfill must not be double-counted"
+        );
     }
 
     #[test]

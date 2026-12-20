@@ -393,6 +393,22 @@ pub fn is_partition_name(name: &str) -> bool {
     })
 }
 
+/// Records `rollup_start_ms` once via `INSERT OR IGNORE` and returns the
+/// persisted value. Calling this synchronously during startup prevents live
+/// flushes from being timestamped earlier than the backfill cutoff and
+/// double-counted when backfill runs asynchronously.
+pub(crate) fn ensure_rollup_start(conn: &Connection, now_ms: i64) -> rusqlite::Result<i64> {
+    conn.execute(
+        "INSERT OR IGNORE INTO stats_meta (key, value) VALUES ('rollup_start_ms', ?1)",
+        [now_ms],
+    )?;
+    conn.query_row(
+        "SELECT value FROM stats_meta WHERE key = 'rollup_start_ms'",
+        [],
+        |row| row.get(0),
+    )
+}
+
 /// Folds partitions written before the rollups existed into them, so the
 /// dashboard shows existing history immediately after an upgrade.
 ///
@@ -406,15 +422,7 @@ pub fn backfill(db_path: &Path, now_ms: i64) -> rusqlite::Result<usize> {
     let mut conn = Connection::open(db_path)?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
     create_schema(&conn)?;
-    conn.execute(
-        "INSERT OR IGNORE INTO stats_meta (key, value) VALUES ('rollup_start_ms', ?1)",
-        [now_ms],
-    )?;
-    let rollup_start: i64 = conn.query_row(
-        "SELECT value FROM stats_meta WHERE key = 'rollup_start_ms'",
-        [],
-        |row| row.get(0),
-    )?;
+    let rollup_start = ensure_rollup_start(&conn, now_ms)?;
 
     let partitions: Vec<String> = {
         let mut stmt = conn.prepare(
