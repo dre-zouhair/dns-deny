@@ -4,5 +4,6 @@ version = "1.0.0"
 edition.workspace = true
 
 [dependencies]
+idna = { workspace = true }
 serde = { workspace = true }
 tracing = { workspace = true }
