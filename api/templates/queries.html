@@ -1,12 +1,12 @@
 {% import 'forms.html' as f with context %}
-<section id="section-queries-feed" class="ui-section" data-stream-url="{{ stream_url }}" data-signals="{live: {{ 'true' if mode == 'live' else 'false' }}, stream_status: 'connecting…', stream_tick: 0}">
+<section id="section-queries-feed" class="ui-section" data-stream-url="{{ stream_url }}" data-signals="{live: {{ 'true' if mode == 'live' and logging_enabled else 'false' }}, logging_enabled: {{ 'true' if logging_enabled else 'false' }}, stream_status: '{{ 'Query logging is disabled' if not logging_enabled else 'connecting…' }}', stream_tick: 0}">
 {{ f.feedback() }}
 <div class="card query-controls-card">
 <div class="ui-form-row">
   {% if mode != 'history' %}
-  <span role="status" data-text="$live ? $stream_status : 'paused'">{% if mode == 'live' %}Connecting…{% else %}Paused{% endif %}</span>
-  <button class="btn btn-danger" type="button" data-show="$live" data-on:click="$live = false; @get(el.closest('section').dataset.streamUrl, {headers: {'X-Stop-Live': 'true'}, requestCancellation: 'cleanup', retry: 'never'})">Stop Live</button>
-  <button class="btn btn-primary" type="button" data-show="!$live" data-on:click="$live = true; @get(el.closest('section').dataset.streamUrl, {requestCancellation: 'cleanup'})">Start Live</button>
+  <span role="status" data-text="$logging_enabled ? ($live ? $stream_status : 'paused') : 'Query logging is disabled'">{% if not logging_enabled %}Query logging is disabled{% elif mode == 'live' %}connecting…{% else %}paused{% endif %}</span>
+  <button class="btn btn-danger" type="button" data-show="$live &amp;&amp; $logging_enabled" data-on:click="$live = false; @get(el.closest('section').dataset.streamUrl, {headers: {'X-Stop-Live': 'true'}, requestCancellation: 'cleanup', retry: 'never'})">Stop Live</button>
+  <button class="btn btn-primary" type="button" data-show="!$live &amp;&amp; $logging_enabled" data-on:click="$live = true; @get(el.closest('section').dataset.streamUrl, {requestCancellation: 'cleanup'})">Start Live</button>
   {% else %}<a class="btn btn-primary" href="/livetail.html?mode=live&amp;{{ params }}">Start Live</a>{% endif %}
   <a class="btn btn-ghost" href="/livetail.html?mode=paused">Clear</a>
   <a class="btn btn-secondary" href="/ui/queries/export?{{ params }}">Export CSV</a>
@@ -26,6 +26,6 @@
 <div class="tail-row tail-header"><span>Time (UTC)</span><span>Client</span><span>Domain</span><span>Type</span><span>Verdict</span><span>Latency</span></div>
 <div id="query-rows" class="tail-feed" data-ignore>{{ rows|safe }}</div>
 </div></div></div>
-{% if mode == 'live' %}<div id="query-stream" data-init="@get(el.closest('section').dataset.streamUrl, {requestCancellation:'cleanup'})"></div>{% endif %}
+{% if mode == 'live' and logging_enabled %}<div id="query-stream" data-init="@get(el.closest('section').dataset.streamUrl, {requestCancellation:'cleanup'})"></div>{% endif %}
 {% if mode == 'history' %}<nav class="upstream-pagination" aria-label="History pagination">{% if page_number > 1 %}<a class="btn btn-secondary" href="/livetail.html?mode=history&amp;page={{ page_number - 1 }}&amp;{{ params }}">← Previous</a>{% endif %}<span>Page {{ page_number }}</span>{% if count == 100 %}<a class="btn btn-secondary" href="/livetail.html?mode=history&amp;page={{ page_number + 1 }}&amp;{{ params }}">Next →</a>{% endif %}</nav>{% endif %}
 </section>

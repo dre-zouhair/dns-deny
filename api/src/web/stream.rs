@@ -53,6 +53,7 @@ pub(super) async fn history(
         "live"
     };
     context["mode"] = json!(mode);
+    context["logging_enabled"] = json!(state.logger.is_some());
     context["params"] = json!(params(fields));
     context["stream_url"] = json!(format!("/ui/queries/stream?{}", params(fields)));
     let config = state.config.load();
@@ -150,6 +151,14 @@ fn signals(value: Value) -> Event {
         .data(format!("signals {value}"))
 }
 
+fn session_expired_html() -> &'static str {
+    "<div id=\"ui-error\" class=\"rules-error\" role=\"alert\" data-init=\"window.location.replace('/login.html?next=' + encodeURIComponent(window.location.pathname + window.location.search))\">Your session expired. Sign in again.</div>"
+}
+
+fn session_expired_event() -> Event {
+    patch("#ui-error", "outer", session_expired_html())
+}
+
 pub(super) async fn queries(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -163,7 +172,7 @@ pub(super) async fn queries(
     }
     let Some(logger) = state.logger.clone() else {
         return Sse::new(tokio_stream::iter([Ok::<_, Infallible>(signals(
-            json!({"live": false, "stream_status": "Query logging is disabled"}),
+            json!({"live": false, "logging_enabled": false, "stream_status": "Query logging is disabled", "active_stream_url": ""}),
         ))]))
         .into_response();
     };
@@ -184,8 +193,7 @@ pub(super) async fn queries(
         let mut sent_rows = 0usize;
         let mut warning = false;
         if !state.sessions.verify(&token) {
-            let event = patch("#ui-error", "outer", "<p id=\"ui-error\" data-init=\"window.location.replace('/login.html')\">Your session expired. Sign in again.</p>");
-            let _ = tx.send(Ok(event)).await;
+            let _ = tx.send(Ok(session_expired_event())).await;
             return;
         }
         let mut last_verify = std::time::Instant::now();
@@ -217,8 +225,7 @@ pub(super) async fn queries(
                     if !pending.is_empty() || last_verify.elapsed() >= VERIFY_INTERVAL {
                         last_verify = std::time::Instant::now();
                         if !state.sessions.verify(&token) {
-                            let event = patch("#ui-error", "outer", "<p id=\"ui-error\" data-init=\"window.location.replace('/login.html')\">Your session expired. Sign in again.</p>");
-                            let _ = tx.send(Ok(event)).await;
+                            let _ = tx.send(Ok(session_expired_event())).await;
                             break;
                         }
                     }
@@ -308,5 +315,14 @@ mod tests {
             "Phone"
         );
         assert_eq!(alias_for(&config, "192.168.1.11", None), "");
+    }
+
+    #[test]
+    fn session_expired_html_preserves_alert_classes_and_next_param() {
+        let html = session_expired_html();
+        assert!(html.contains(r#"id="ui-error""#));
+        assert!(html.contains(r#"class="rules-error""#));
+        assert!(html.contains(r#"role="alert""#));
+        assert!(html.contains("/login.html?next="));
     }
 }
