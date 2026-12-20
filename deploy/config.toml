@@ -1,11 +1,11 @@
-dnssec_validation = false
+dnssec_validation = true
 ratelimit_qps_per_worker = 1000
 ratelimit_window_duration_secs = 1
 ratelimit_max_ips = 100000
 bind_address = "0.0.0.0"
 cache_l1_max_entries = 100000
 cache_l2_max_size_mb = 256
-cache_negative_ttl_floor_secs = 60
+cache_negative_ttl_fallback_secs = 60
 blocklist_urls = [
     "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
     "https://v.firebog.net/hosts/AdguardDNS.txt",
@@ -14,7 +14,7 @@ blocklist_urls = [
 ]
 blocklist_refresh_cron = "0 0 3 * * *"
 auto_block_upstream_sinkholes = true
-smart_ip_blocking = true
+smart_ip_blocking = false
 device_blocking_enabled = true
 device_schedules = []
 local_dns_records = []
@@ -23,7 +23,7 @@ blocked_services = []
 custom_services = []
 protection_pause_default_duration_secs = 172800
 ml_scoring_enabled = false
-enforce_safesearch = true
+enforce_safesearch = false
 recursive_resolver_enabled = false
 encrypted_upstream_enabled = false
 encrypted_upstream_url = "https://cloudflare-dns.com/dns-query"
