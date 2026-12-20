@@ -70,11 +70,3 @@ stored independently from configuration so retention cannot remove settings.
 
 Sources: [API and authentication](../api/src/lib.rs),
 [dashboard](../api/src/web/mod.rs), and [build features](../Cargo.toml).
-
-## Historical records
-
-Completed resolver/SQLite migration plans and implementation-era endpoint/UI
-specifications are preserved in
-[Git history before consolidation](https://github.com/dre-zouhair/dns-deny/tree/b33de6fe83cf6ba67cfd7ee0075bb78c5f157bac/docs).
-Their code snippets, API names, and checklist states describe that revision;
-use the current guides for setup and development instructions.

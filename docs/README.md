@@ -10,9 +10,6 @@
 | [Deployment](../deploy/DEPLOYMENT.md) | Service setup, HTTPS, verification, backups, and upgrades |
 | [Debian packaging](../deploy/DEBIAN_PACKAGING.md) | Package targets, build options, artifact names, and installed paths |
 
-The static site is in `landing/`. [Site maintenance](../landing/README.md)
-covers publishing, URLs, and metadata.
-
 ## Development
 
 | Guide | Owns |
@@ -24,5 +21,4 @@ covers publishing, URLs, and metadata.
 
 Keep detailed instructions in the owning guide and link to them from other entry
 points. Retain short state/password/data-loss reminders beside commands that need
-them. Completed plans and implementation-era specifications remain in
-[Git history](ARCHITECTURE.md#historical-records).
+them.

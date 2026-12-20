@@ -2,8 +2,6 @@
 
 The maintained, field-by-field manual is the
 [HTML configuration reference](https://dns-deny.larandj.com/configuration.html).
-Its source is [landing/configuration.html](landing/configuration.html); open that
-file locally to read it offline. Update setting descriptions there.
 
 Start a new installation with the complete [general seed](config/default.toml)
 or [Pi Zero seed](config/pi-zero.toml). Replace its sample administrator password

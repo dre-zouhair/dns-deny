@@ -8,6 +8,11 @@ cd "$WORKSPACE_ROOT"
 
 ARCH="${1:-amd64}"
 RUST_TARGET=""
+VERSION="${VERSION:-$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)}"
+if [ -z "$VERSION" ]; then
+    echo "Failed to determine package version from Cargo.toml" >&2
+    exit 1
+fi
 
 # VARIANT selects what the admin server includes:
 #   full      dashboard and JSON API (default)
@@ -96,7 +101,7 @@ chmod 644 "$STAGING_DIR/lib/systemd/system/dns-deny.service"
 echo "=== 4. Creating Debian packaging scripts and metadata ==="
 cat << EOF > "$STAGING_DIR/DEBIAN/control"
 Package: dns-deny
-Version: 0.1.0
+Version: $VERSION
 Section: net
 Priority: optional
 Architecture: $ARCH
@@ -180,9 +185,9 @@ chmod 755 "$STAGING_DIR/DEBIAN/postrm"
 
 echo "=== 5. Building Debian Package ==="
 mkdir -p target
-DEB_NAME="target/dns-deny_0.1.0${VARIANT_SUFFIX}_${ARCH}.deb"
+DEB_NAME="target/dns-deny_${VERSION}${VARIANT_SUFFIX}_${ARCH}.deb"
 if [ "$RUST_TARGET" = "arm-unknown-linux-gnueabihf" ]; then
-    DEB_NAME="target/dns-deny_0.1.0_pi-zero${VARIANT_SUFFIX}_${ARCH}.deb"
+    DEB_NAME="target/dns-deny_${VERSION}_pi-zero${VARIANT_SUFFIX}_${ARCH}.deb"
 fi
 dpkg-deb --build "$STAGING_DIR" "$DEB_NAME"
 

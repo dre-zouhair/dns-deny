@@ -1,5 +1,5 @@
 # .github/workflows/release.yml
-name: Build and Release Debian Package
+name: Build and Release Debian Packages
 
 on:
   push:
@@ -11,44 +11,144 @@ permissions:
   contents: write
 
 jobs:
-  build-release:
-    name: Build & Release Package
-    runs-on: ubuntu-latest
+  test:
+    name: Test Workspace & Variants
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify Tag Matches Cargo.toml Version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          CARGO_VERSION="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          echo "Tag version: $TAG_VERSION, Cargo.toml version: $CARGO_VERSION"
+          if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
+            echo "Error: tag $GITHUB_REF_NAME does not match Cargo.toml version $CARGO_VERSION" >&2
+            exit 1
+          fi
+
       - name: Install System Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y dpkg-dev pkg-config libssl-dev build-essential
+          sudo apt-get install -y build-essential pkg-config
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Rust Dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          key: test
 
-      - name: Run Tests (Release Mode)
-        run: cargo test --release --all
+      - name: Run Workspace Tests
+        run: cargo test --workspace
 
-      - name: Build Debian Package
+      - name: Run Variant Tests
+        run: make test-variants
+
+  build:
+    name: Build .deb (${{ matrix.arch }})
+    needs: test
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            script_arg: amd64
+            rust_target: ''
+          - arch: arm64
+            script_arg: arm64
+            rust_target: aarch64-unknown-linux-gnu
+          - arch: pi-zero
+            script_arg: armhf
+            rust_target: arm-unknown-linux-gnueabihf
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install System Dependencies (amd64)
+        if: matrix.arch == 'amd64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev pkg-config build-essential
+
+      - name: Install System Dependencies (arm64)
+        if: matrix.arch == 'arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev pkg-config build-essential gcc-aarch64-linux-gnu
+
+      - name: Install System Dependencies (pi-zero)
+        if: matrix.arch == 'pi-zero'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install cross (pi-zero)
+        if: matrix.arch == 'pi-zero'
+        uses: taiki-e/install-action@cross
+
+      - name: Cache Rust Dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
+
+      - name: Build All .deb Variants
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
         run: |
           chmod +x ./deploy/build_deb.sh
-          ./deploy/build_deb.sh
+          for variant in full no-api api-only; do
+            echo "::group::Building ${{ matrix.arch }} ($variant)"
+            VARIANT="$variant" ./deploy/build_deb.sh "${{ matrix.script_arg }}"
+            echo "::endgroup::"
+          done
+          ls -lh target/dns-deny_*.deb
 
-      - name: Upload Build Artifact
+      - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: dns-deny-debian-package
+          name: deb-${{ matrix.arch }}
           path: target/dns-deny_*.deb
+          if-no-files-found: error
 
-      - name: Create GitHub Release and Upload Asset
-        if: startsWith(github.ref, 'refs/tags/')
+  release:
+    name: Create GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Download All .deb Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: deb-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 Checksums
+        run: |
+          cd release-assets
+          sha256sum *.deb > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release and Upload Assets
         uses: softprops/action-gh-release@v2
         with:
-          files: target/dns-deny_*.deb
+          files: release-assets/*
           generate_release_notes: true
+          fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

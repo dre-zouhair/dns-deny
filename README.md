@@ -94,7 +94,7 @@ Use `CHROME_BIN` for a custom browser path and `UI_SCREENSHOT` for a PNG capture
 
 `src/` wires the service together; workspace crates implement DNS, filtering,
 ingestion, logging, administration, scoring, and shared rule types. Browser assets
-are in `static/`, the product site in `landing/`, and packaging in `deploy/`.
+are in `static/`, and packaging in `deploy/`.
 See [architecture decisions](docs/ARCHITECTURE.md) for ownership and update boundaries.
 
 ## License

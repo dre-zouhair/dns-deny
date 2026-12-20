@@ -6,9 +6,8 @@ L1 retrieval plus TTL adjustment, eight local blocklist endpoints delayed by
 probe counts allocations on its calling thread. It uses temporary files and
 localhost listeners and does not contact public DNS or blocklist providers.
 
-[Recorded samples](performance-review.csv) compare correctness commit
-`4ec6053` with the subsequent performance changes on an Intel Xeon E3-1241 v3
-host. Five runs alternated baseline and optimized executables; each cache
+[Recorded samples](performance-review.csv) compare the pre-optimization baseline
+with the subsequent performance changes on an Intel Xeon E3-1241 v3 host. Five runs alternated baseline and optimized executables; each cache
 sample is itself the median of seven 25,000-operation loops. Median results:
 
 | Probe | Baseline | Optimized |

@@ -1,4 +1,4 @@
-.PHONY: help build build-release build-release-no-api build-release-api-only build-pi-zero-no-api build-pi-zero-api-only release-deb-no-api release-deb-arm64-no-api release-deb-pi-zero-no-api release-deb-api-only release-deb-arm64-api-only release-deb-pi-zero-api-only test-variants test test-integration build-loadtest test-loadtest docker-up docker-down docker-rebuild release-deb release-deb-arm64 build-pi-zero release-deb-pi-zero
+.PHONY: help build build-release build-release-no-api build-release-api-only build-pi-zero-no-api build-pi-zero-api-only release release-patch release-minor release-major release-deb-no-api release-deb-arm64-no-api release-deb-pi-zero-no-api release-deb-api-only release-deb-arm64-api-only release-deb-pi-zero-api-only test-variants test test-integration build-loadtest test-loadtest docker-up docker-down docker-rebuild release-deb release-deb-arm64 build-pi-zero release-deb-pi-zero
 
 help:
 	@echo "build                - cargo build (debug, whole workspace)"
@@ -15,6 +15,8 @@ help:
 	@echo "docker-up            - build the image and start the dev container (deploy/docker-compose.yml)"
 	@echo "docker-down          - stop and remove the dev container"
 	@echo "docker-rebuild       - stop, rebuild the image with --no-cache, and restart the dev container"
+	@echo "release VERSION=X.Y.Z|patch|minor|major - bump Cargo.toml/Cargo.lock + deploy docs, commit, and tag locally"
+	@echo "release-patch / release-minor / release-major - auto-increment version, commit, and tag locally"
 	@echo "release-deb          - build the amd64 .deb package (target/dns-deny_*_amd64.deb)"
 	@echo "release-deb-arm64    - build the arm64 .deb package (target/dns-deny_*_arm64.deb)"
 	@echo "release-deb-pi-zero  - build the Raspberry Pi Zero ARMv6 .deb package using config/pi-zero.toml"
@@ -70,6 +72,22 @@ docker-rebuild:
 	docker compose -f deploy/docker-compose.yml down -v
 	docker compose -f deploy/docker-compose.yml build --no-cache
 	docker compose -f deploy/docker-compose.yml up -d
+
+release:
+	@if [ -z "$(VERSION)" ]; then \
+		echo "Usage: make release VERSION=1.0.0 (or patch|minor|major)" >&2; \
+		exit 1; \
+	fi
+	./deploy/release.sh "$(VERSION)"
+
+release-patch:
+	./deploy/release.sh patch
+
+release-minor:
+	./deploy/release.sh minor
+
+release-major:
+	./deploy/release.sh major
 
 release-deb:
 	./deploy/build_deb.sh amd64
