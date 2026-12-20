@@ -342,6 +342,35 @@ mod tests {
     }
 
     #[test]
+    fn build_doh_query_sets_id_zero_forces_rd_and_handles_cd() {
+        let name = Name::from_ascii("example.com.").unwrap();
+
+        let msg_no_val = build_doh_query(
+            hickory_proto::op::OpCode::Query,
+            name.clone(),
+            RecordType::A,
+            None,
+            true,
+            false,
+        );
+        assert_eq!(msg_no_val.metadata.id, 0);
+        assert!(msg_no_val.metadata.recursion_desired);
+        assert!(msg_no_val.metadata.checking_disabled);
+
+        let msg_val = build_doh_query(
+            hickory_proto::op::OpCode::Query,
+            name,
+            RecordType::A,
+            None,
+            true,
+            true,
+        );
+        assert_eq!(msg_val.metadata.id, 0);
+        assert!(msg_val.metadata.recursion_desired);
+        assert!(!msg_val.metadata.checking_disabled);
+    }
+
+    #[test]
     fn test_auto_blockable_rejects_private_and_single_label_names() {
         use std::str::FromStr;
         let blockable = |s: &str| is_auto_blockable(&Name::from_str(s).unwrap());
@@ -839,17 +868,14 @@ impl DnsHandler {
             let Some(doh) = self.doh_client.load_full() else {
                 return Err("DoH is enabled but no live client is configured".to_string());
             };
-            let id = request.metadata.id;
-            let op_code = request.metadata.op_code;
-            let mut msg =
-                hickory_proto::op::Message::new(id, hickory_proto::op::MessageType::Query, op_code);
-
-            msg.metadata.recursion_desired = request.metadata.recursion_desired;
-            msg.edns = request.edns.clone();
-            msg.add_query(hickory_proto::op::Query::query(
+            let msg = build_doh_query(
+                request.metadata.op_code,
                 name_owned.clone(),
                 query_type,
-            ));
+                request.edns.clone(),
+                request.metadata.checking_disabled,
+                dnssec_validation,
+            );
 
             let result = if dnssec_validation {
                 doh.query_validated(msg).await.map_err(
@@ -1263,6 +1289,24 @@ fn standard_lookup_answer(
         }
         Err(e) => Err(format!("{:?}", e)),
     }
+}
+
+fn build_doh_query(
+    op_code: hickory_proto::op::OpCode,
+    name: hickory_proto::rr::Name,
+    query_type: RecordType,
+    edns: Option<hickory_proto::op::Edns>,
+    checking_disabled: bool,
+    dnssec_validation: bool,
+) -> hickory_proto::op::Message {
+    // RFC 8484 §4.1 recommends message ID 0 on DoH queries for HTTP cacheability.
+    let mut msg = hickory_proto::op::Message::new(0, hickory_proto::op::MessageType::Query, op_code);
+    // Coalesced followers expect a recursive answer even if the leader sent RD=0.
+    msg.metadata.recursion_desired = true;
+    msg.metadata.checking_disabled = !dnssec_validation && checking_disabled;
+    msg.edns = edns;
+    msg.add_query(hickory_proto::op::Query::query(name, query_type));
+    msg
 }
 
 fn is_sinkhole_record(record: &Record) -> bool {
@@ -1937,9 +1981,13 @@ impl RequestHandler for DnsHandler {
                         .policy_error(request, response_handle, &key, now, code, "Answer Policy")
                         .await;
                 }
-                // Only successful positive/negative responses are cacheable.
-                // Transport failures and SERVFAIL must remain transient.
-                if CachedResponse::is_cacheable(response_code) && cached_response.original_ttl > 0 {
+                // Only successful positive/negative non-sinkhole responses are cacheable.
+                // Transport failures, SERVFAIL, and sinkholes (e.g. from bypassed leaders)
+                // must remain transient so they never poison L1/L2 caches.
+                if CachedResponse::is_cacheable(response_code)
+                    && cached_response.original_ttl > 0
+                    && discovery != DiscoveryVerdict::Sinkhole
+                {
                     resolved
                         .cache_published
                         .get_or_init(|| async {
