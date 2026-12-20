@@ -665,13 +665,18 @@ impl DnsHandler {
         authorities: &[Record],
         additionals: &[Record],
     ) -> ResponseInfo {
-        let mut response_edns = request.edns.clone();
-        if request.protocol().is_datagram()
-            && let Some(edns) = response_edns.as_mut()
-        {
+        let response_edns = request.edns.as_ref().map(|req_edns| {
+            let mut edns = hickory_proto::op::Edns::new();
             edns.set_version(0);
-            edns.set_max_payload(edns.max_payload().clamp(512, 1232));
-        }
+            edns.set_dnssec_ok(req_edns.flags().dnssec_ok);
+            let max_payload = if request.protocol().is_datagram() {
+                req_edns.max_payload().clamp(512, 1232)
+            } else {
+                req_edns.max_payload().max(512)
+            };
+            edns.set_max_payload(max_payload);
+            edns
+        });
         // Hickory's response encoder enforces the advertised payload and sets
         // TC itself. Avoid encoding the entire response twice per UDP query.
         let mut builder = MessageResponseBuilder::from_message_request(request);
@@ -1245,6 +1250,18 @@ impl RequestHandler for DnsHandler {
                 )
                 .await;
         };
+        if request.edns.as_ref().is_some_and(|edns| edns.version() > 0) {
+            return self
+                .send_dns_response(
+                    request,
+                    response_handle,
+                    Self::response_metadata(request, ResponseCode::BADVERS, false),
+                    &[],
+                    &[],
+                    &[],
+                )
+                .await;
+        }
         if let Err(error) = self.updater.ensure_current_sources().await {
             error!("Cannot reconcile filtering sources: {error}");
             return self

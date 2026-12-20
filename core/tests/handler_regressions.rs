@@ -489,3 +489,80 @@ async fn concurrent_misses_share_one_fetch_and_then_use_cache() {
     assert_eq!(harness.query("burst.example.").await.answers.len(), 1);
     assert_eq!(mock.request_count("burst.example.", RecordType::A).await, 1);
 }
+
+#[tokio::test]
+async fn edns_badvers_and_no_option_echo() {
+    use hickory_proto::op::Edns;
+    use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
+
+    let mock = DnsMock::start().await.unwrap();
+    mock.set_fixture(
+        "edns.example.",
+        RecordType::A,
+        Fixture::PositiveA {
+            address: A::new(192, 0, 2, 10),
+            ttl: 60,
+        },
+    )
+    .await;
+    let harness = Harness::start(&mock, |_| {}).await;
+
+    let send_raw = |req: Message| {
+        let addr = harness.address;
+        async move {
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            socket.send_to(&req.to_vec().unwrap(), addr).await.unwrap();
+            let mut bytes = [0; 4096];
+            let (len, _) =
+                tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut bytes))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            Message::from_bytes(&bytes[..len]).unwrap()
+        }
+    };
+
+    // EDNS version 1 must return BADVERS with EDNS version 0 and empty sections.
+    let mut bad_ver = Message::query();
+    bad_ver.metadata.recursion_desired = true;
+    bad_ver.add_query(Query::query(
+        Name::from_ascii("edns.example.").unwrap(),
+        RecordType::A,
+    ));
+    let mut edns1 = Edns::new();
+    edns1.set_version(1);
+    edns1.set_max_payload(1232);
+    bad_ver.set_edns(edns1);
+    let resp = send_raw(bad_ver).await;
+    // EDNS version 1 must return BADVERS (extended RCODE 16, decoded as BADSIG/BADVERS
+    // by hickory-proto since both share wire code 16) with EDNS version 0 and empty sections.
+    assert_eq!(u16::from(resp.metadata.response_code), u16::from(ResponseCode::BADVERS));
+    assert_eq!(resp.edns.as_ref().map(Edns::version), Some(0));
+    assert!(resp.answers.is_empty());
+    assert!(resp.authorities.is_empty());
+    assert!(resp.additionals.is_empty());
+    assert_eq!(mock.request_count("edns.example.", RecordType::A).await, 0);
+
+    // EDNS version 0 with client options must not echo those options back.
+    let mut with_opt = Message::query();
+    with_opt.metadata.recursion_desired = true;
+    with_opt.add_query(Query::query(
+        Name::from_ascii("edns.example.").unwrap(),
+        RecordType::A,
+    ));
+    let mut edns0 = Edns::new();
+    edns0.set_version(0);
+    edns0.set_dnssec_ok(true);
+    edns0.set_max_payload(4096);
+    edns0
+        .options_mut()
+        .insert(EdnsOption::Unknown(EdnsCode::NSID.into(), vec![1, 2, 3, 4]));
+    with_opt.set_edns(edns0);
+    let resp = send_raw(with_opt).await;
+    assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
+    let resp_edns = resp.edns.expect("expected EDNS OPT in response");
+    assert_eq!(resp_edns.version(), 0);
+    assert!(resp_edns.flags().dnssec_ok);
+    assert_eq!(resp_edns.max_payload(), 1232);
+    assert!(resp_edns.options().as_ref().is_empty());
+}
