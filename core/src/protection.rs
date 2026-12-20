@@ -156,13 +156,13 @@ impl PauseSweeper {
             }
         };
 
+        if category_expired && let Err(error) = self.updater.ensure_current_sources().await {
+            error!("Pause sweep: failed to publish resumed categories: {error}");
+        }
+
         if other_expired {
             self.l1_cache.clear();
             self.l2_cache.clear().await;
-        }
-
-        if category_expired && let Err(error) = self.updater.ensure_current_sources().await {
-            error!("Pause sweep: failed to publish resumed categories: {error}");
         }
     }
 }
