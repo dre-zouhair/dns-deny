@@ -61,11 +61,25 @@ impl NetworkTracker {
             return;
         }
         if self.devices.len() >= self.max_entries {
-            // Materialize the key before removing it. Keeping the iterator
-            // temporary alive during `remove` would retain a shard guard and
-            // deadlock when the map is at capacity.
-            let oldest_ip = self.devices.iter().next().map(|entry| *entry.key());
-            if let Some(oldest_ip) = oldest_ip {
+            // Materialize keys before removing them. Keeping an iterator guard
+            // alive during `remove` would deadlock the DashMap shard.
+            let mut expired = Vec::new();
+            let mut oldest: Option<(IpAddr, SystemTime)> = None;
+            for entry in self.devices.iter() {
+                if is_expired(entry.last_seen, now, self.entry_ttl) {
+                    expired.push(*entry.key());
+                } else if oldest.is_none_or(|(_, ts)| entry.last_seen < ts) {
+                    oldest = Some((*entry.key(), entry.last_seen));
+                }
+            }
+            for expired_ip in expired {
+                self.devices.remove_if(&expired_ip, |_, device| {
+                    is_expired(device.last_seen, now, self.entry_ttl)
+                });
+            }
+            if self.devices.len() >= self.max_entries
+                && let Some((oldest_ip, _)) = oldest
+            {
                 self.devices.remove(&oldest_ip);
             }
         }
@@ -87,11 +101,6 @@ impl NetworkTracker {
             device.query_count = 0;
         }
         device.last_seen = now;
-        let neighbors = self.neighbors.load();
-        let mac = neighbors.get(&device.ip);
-        if device.mac.as_ref() != mac {
-            device.mac = mac.cloned();
-        }
         device.query_count += 1;
     }
 
@@ -107,12 +116,21 @@ impl NetworkTracker {
     }
 
     fn replace_neighbors(&self, neighbors: std::collections::HashMap<IpAddr, String>) {
+        // Hold `admission` so a concurrent new-device insert cannot observe the
+        // previous neighbor snapshot after the loop below has passed its shard.
+        let _admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = Arc::new(neighbors);
+        // Publish before updating existing devices so any reader sees the new
+        // snapshot first.
+        self.neighbors.store(snapshot.clone());
         // Absence or failure invalidates old identity; never retain a stale
         // whitelist after lease turnover or a failed neighbor lookup.
         for mut device in self.devices.iter_mut() {
-            device.mac = neighbors.get(device.key()).cloned();
+            let next = snapshot.get(device.key());
+            if device.mac.as_ref() != next {
+                device.mac = next.cloned();
+            }
         }
-        self.neighbors.store(Arc::new(neighbors));
     }
 
     /// Refreshes neighbor mappings off the query path; device lookups use only memory.
@@ -153,6 +171,20 @@ impl NetworkTracker {
             None
         } else {
             Some(entry.value().clone())
+        }
+    }
+
+    /// Looks up only a client's current MAC address without cloning `DeviceInfo`.
+    pub fn find_mac(&self, ip: &IpAddr) -> Option<String> {
+        let entry = self.devices.get(ip)?;
+        if is_expired(entry.last_seen, SystemTime::now(), self.entry_ttl) {
+            drop(entry);
+            self.devices.remove_if(ip, |_, device| {
+                is_expired(device.last_seen, SystemTime::now(), self.entry_ttl)
+            });
+            None
+        } else {
+            entry.mac.clone()
         }
     }
 }
@@ -273,5 +305,37 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(5)).await;
         assert!(tracker.get_devices().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn at_capacity_purges_expired_entries_before_evicting_live_ones() {
+        let tracker = NetworkTracker::with_limits(2, Duration::from_millis(50));
+        let ip1: IpAddr = "10.0.0.1".parse().unwrap();
+        let ip2: IpAddr = "10.0.0.2".parse().unwrap();
+        let ip3: IpAddr = "10.0.0.3".parse().unwrap();
+
+        tracker.track_query(ip1).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // ip1 is expired; ip2 is fresh.
+        tracker.track_query(ip2).await;
+        tracker.track_query(ip3).await;
+
+        assert!(tracker.find_device(&ip1).is_none());
+        assert!(tracker.find_device(&ip2).is_some());
+        assert!(tracker.find_device(&ip3).is_some());
+        assert_eq!(tracker.find_mac(&ip2), None);
+    }
+
+    #[tokio::test]
+    async fn find_mac_tracks_neighbor_updates() {
+        let tracker = NetworkTracker::new();
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        tracker.track_query(ip).await;
+        assert_eq!(tracker.find_mac(&ip), None);
+        tracker.replace_neighbors(std::collections::HashMap::from([(
+            ip,
+            "02:aa:bb:cc:dd:ee".into(),
+        )]));
+        assert_eq!(tracker.find_mac(&ip).as_deref(), Some("02:aa:bb:cc:dd:ee"));
     }
 }
