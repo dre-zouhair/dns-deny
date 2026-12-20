@@ -7,10 +7,11 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{self, Receiver, Sender};
+use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 pub mod stats;
@@ -32,6 +33,9 @@ pub struct QueryLogger {
     tx: Sender<LogEntry>,
     broadcast_tx: tokio::sync::broadcast::Sender<LogEntry>,
     dropped_count: Arc<AtomicU64>,
+    shutting_down: Arc<AtomicBool>,
+    shutdown_tx: watch::Sender<bool>,
+    worker_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl QueryLogger {
@@ -40,6 +44,8 @@ impl QueryLogger {
         let rx = Arc::new(Mutex::new(rx));
         let db_path = db_path.as_ref().to_path_buf();
         let dropped_count = Arc::new(AtomicU64::new(0));
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (broadcast_tx, _) = tokio::sync::broadcast::channel(1000);
 
         // Establish durable WAL mode before worker and retention connections can
@@ -51,7 +57,7 @@ impl QueryLogger {
             );
         }
 
-        spawn_logger_supervisor(db_path.clone(), rx);
+        let worker_handle = spawn_logger_supervisor(db_path.clone(), rx, shutdown_rx);
 
         spawn_stats_backfill(db_path.clone());
 
@@ -61,6 +67,9 @@ impl QueryLogger {
             tx,
             broadcast_tx,
             dropped_count,
+            shutting_down,
+            shutdown_tx,
+            worker_handle: Mutex::new(Some(worker_handle)),
         }
     }
 
@@ -75,6 +84,11 @@ impl QueryLogger {
         verdict: FilterVerdict,
         resolver: Cow<'static, str>,
     ) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            warn!("Query logger is shutting down. Dropping log entry");
+            return;
+        }
+
         let entry = LogEntry {
             timestamp: SystemTime::now(),
             client_ip,
@@ -107,6 +121,20 @@ impl QueryLogger {
         }
     }
 
+    /// Stops accepting new log entries, drains everything already queued,
+    /// flushes pending entries to SQLite, and waits for the worker task to exit.
+    /// Safe to call multiple times or concurrently.
+    pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
+        let handle = self.worker_handle.lock().await.take();
+        if let Some(handle) = handle
+            && let Err(e) = handle.await
+        {
+            error!("Logger supervisor task panicked during shutdown: {:?}", e);
+        }
+    }
+
     pub fn dropped_count(&self) -> u64 {
         self.dropped_count.load(Ordering::Relaxed)
     }
@@ -128,7 +156,11 @@ fn restart_backoff(consecutive_failures: u32) -> Duration {
     Duration::from_secs(1u64 << consecutive_failures.min(6)).min(MAX_RESTART_BACKOFF)
 }
 
-fn spawn_logger_supervisor(db_path: PathBuf, rx: Arc<Mutex<Receiver<LogEntry>>>) {
+fn spawn_logger_supervisor(
+    db_path: PathBuf,
+    rx: Arc<Mutex<Receiver<LogEntry>>>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         // Keep pending entries across worker errors or panics. Only a successful
         // SQLite commit removes them; the supervisor owns the batch across retries.
@@ -139,10 +171,12 @@ fn spawn_logger_supervisor(db_path: PathBuf, rx: Arc<Mutex<Receiver<LogEntry>>>)
             let db_path_clone = db_path.clone();
             let rx_clone = rx.clone();
             let batch_clone = batch.clone();
+            let shutdown_rx_clone = shutdown_rx.clone();
             let attempt_start = Instant::now();
 
-            let handle =
-                tokio::spawn(async move { run_worker(db_path_clone, rx_clone, batch_clone).await });
+            let handle = tokio::spawn(async move {
+                run_worker(db_path_clone, rx_clone, batch_clone, shutdown_rx_clone).await
+            });
 
             match handle.await {
                 Ok(Ok(())) => {
@@ -157,6 +191,11 @@ fn spawn_logger_supervisor(db_path: PathBuf, rx: Arc<Mutex<Receiver<LogEntry>>>)
                 }
             }
 
+            if *shutdown_rx.borrow() {
+                warn!("Logger worker stopped during shutdown; not restarting");
+                break;
+            }
+
             if attempt_start.elapsed() >= HEALTHY_RUNTIME_RESETS_BACKOFF {
                 consecutive_failures = 0;
             }
@@ -168,7 +207,7 @@ fn spawn_logger_supervisor(db_path: PathBuf, rx: Arc<Mutex<Receiver<LogEntry>>>)
             );
             tokio::time::sleep(backoff).await;
         }
-    });
+    })
 }
 
 /// Opens a connection and reapplies per-connection pragmas. WAL mode is
@@ -290,6 +329,7 @@ async fn run_worker(
     db_path: PathBuf,
     rx: Arc<Mutex<Receiver<LogEntry>>>,
     batch: Arc<Mutex<Vec<LogEntry>>>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut conn = Some(
         tokio::task::spawn_blocking(move || -> rusqlite::Result<Connection> {
@@ -305,8 +345,9 @@ async fn run_worker(
     let mut ticker = tokio::time::interval(FLUSH_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_pruned_hour = None;
+    let mut shutdown_requested = *shutdown_rx.borrow();
 
-    loop {
+    while !shutdown_requested {
         tokio::select! {
             item = rx.recv() => match item {
                 Some(entry) => {
@@ -321,6 +362,11 @@ async fn run_worker(
                 }
                 None => break,
             },
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    shutdown_requested = true;
+                }
+            }
             _ = ticker.tick() => {
                 if !batch.lock().await.is_empty() {
                     flush(&mut conn, &batch).await?;
@@ -332,6 +378,18 @@ async fn run_worker(
                     last_pruned_hour = Some(hour);
                 }
             }
+        }
+    }
+
+    // Drain any entries already queued in the channel before the final flush.
+    while let Ok(entry) = rx.try_recv() {
+        let full = {
+            let mut batch_lock = batch.lock().await;
+            batch_lock.push(entry);
+            batch_lock.len() >= MAX_BATCH_ENTRIES
+        };
+        if full {
+            flush(&mut conn, &batch).await?;
         }
     }
 
@@ -849,5 +907,44 @@ mod tests {
 
         // Migration must be idempotent for tables that already have the column.
         migrate_legacy_tables(&conn).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_drains_and_flushes_all_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("shutdown.db");
+
+        let logger = QueryLogger::new(&db_path, 256, 90);
+        for i in 0..75 {
+            logger.log(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                format!("shutdown-{i}.example"),
+                RecordType::A,
+                ResponseCode::NoError,
+                50,
+                FilterVerdict::Pass,
+                Cow::Borrowed("Test"),
+            );
+        }
+
+        // Shutdown immediately without waiting for the 200ms flush timer.
+        logger.shutdown().await;
+        // Calling shutdown again must be a safe no-op.
+        logger.shutdown().await;
+
+        // Logging after shutdown must be ignored cleanly.
+        logger.log(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            "after-shutdown.example".to_string(),
+            RecordType::A,
+            ResponseCode::NoError,
+            50,
+            FilterVerdict::Pass,
+            Cow::Borrowed("Test"),
+        );
+
+        let conn = Connection::open(&db_path).unwrap();
+        let totals = stats::totals(&conn, stats::Window::All, now_epoch_ms()).unwrap();
+        assert_eq!(totals.total, 75, "all queued entries must be flushed on shutdown");
     }
 }
