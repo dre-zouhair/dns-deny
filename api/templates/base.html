@@ -5,7 +5,7 @@
   <title>DNS Deny — {{ title|default('Sign In') }}</title>
   <link rel="stylesheet" href="/styles.css?v={{ asset_version }}">
   <script nonce="__PAGE_NONCE__" src="/ui.js?v={{ asset_version }}"></script>
-  <script type="module" src="/vendor/datastar-1.0.4.js"></script>
+  {% block scripts %}<script type="module" src="/vendor/datastar-1.0.4.js"></script>{% endblock %}
 </head>
 <body>
 {% block body %}{% endblock %}
