@@ -22,9 +22,9 @@
 <p id="query-warning" class="settings-note"></p>
 {% if mode == 'history' %}<p>{{ count }} queries on page {{ page_number }}.</p>{% else %}<p data-text="($stream_tick, document.getElementById('query-rows')?.childElementCount ?? 0) + ' displayed (maximum 500)'">0 displayed (maximum 500)</p>{% endif %}
 </div>
-<div class="card query-log-card"><div class="query-log-scroll" tabindex="0" role="region" aria-label="DNS query log; scroll horizontally to see all columns"><div class="query-log-table">
-<div class="tail-row tail-header"><span>Time (UTC)</span><span>Client</span><span>Domain</span><span>Type</span><span>Verdict</span><span>Latency</span></div>
-<div id="query-rows" class="tail-feed" data-ignore>{{ rows|safe }}</div>
+<div class="card query-log-card"><div class="query-log-scroll" tabindex="0" role="region" aria-label="DNS query log; scroll horizontally to see all columns"><div class="query-log-table" role="table" aria-label="DNS query log">
+<div class="tail-row tail-header" role="row"><span role="columnheader">Time (UTC)</span><span role="columnheader">Client</span><span role="columnheader">Domain</span><span role="columnheader">Type</span><span role="columnheader">Verdict</span><span role="columnheader">Latency</span></div>
+<div id="query-rows" class="tail-feed" role="rowgroup" data-ignore>{{ rows|safe }}</div>
 </div></div></div>
 {% if mode == 'live' and logging_enabled %}<div id="query-stream-{{ stream_key }}" hidden data-query-stream data-stream-url="{{ stream_url }}" data-init="$active_stream_url = el.dataset.streamUrl; $stream_status = 'connecting…'; @get(el.dataset.streamUrl, {requestCancellation:'cleanup'})"></div>{% endif %}
 {% if mode == 'history' %}<nav class="upstream-pagination" aria-label="History pagination">{% if page_number > 1 %}<a class="btn btn-secondary" href="/livetail.html?mode=history&amp;page={{ page_number - 1 }}&amp;{{ params }}">← Previous</a>{% endif %}<span>Page {{ page_number }}</span>{% if count == 100 %}<a class="btn btn-secondary" href="/livetail.html?mode=history&amp;page={{ page_number + 1 }}&amp;{{ params }}">Next →</a>{% endif %}</nav>{% endif %}
