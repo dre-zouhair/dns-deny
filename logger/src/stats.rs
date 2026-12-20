@@ -31,6 +31,14 @@ pub const DIM_CLIENT: &str = "client";
 pub const DIM_QTYPE: &str = "qtype";
 pub const DIM_RESOLVER: &str = "resolver";
 
+const ALL_DIMS: [&str; 5] = [
+    DIM_BLOCKED_DOMAIN,
+    DIM_ALLOWED_DOMAIN,
+    DIM_CLIENT,
+    DIM_QTYPE,
+    DIM_RESOLVER,
+];
+
 const SCHEMA_SQL: &str = "
     CREATE TABLE IF NOT EXISTS stats_hourly_totals (
         hour_ms INTEGER PRIMARY KEY,
@@ -189,10 +197,14 @@ pub(crate) fn record_batch(tx: &Transaction, entries: &[LogEntry]) -> rusqlite::
 
 /// Drops per-hour dimension rows that have aged out of every 24h window.
 pub(crate) fn prune_hourly_dim(conn: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
-    conn.execute(
-        "DELETE FROM stats_hourly_dim WHERE hour_ms < ?1",
-        [now_ms - HOURLY_DIM_RETENTION_MS],
-    )
+    let cutoff = now_ms - HOURLY_DIM_RETENTION_MS;
+    let mut stmt =
+        conn.prepare_cached("DELETE FROM stats_hourly_dim WHERE dim = ?1 AND hour_ms < ?2")?;
+    let mut deleted = 0;
+    for dim in ALL_DIMS {
+        deleted += stmt.execute(params![dim, cutoff])?;
+    }
+    Ok(deleted)
 }
 
 /// Deletes rollup rows for days before `threshold_day` (days since the Unix
@@ -203,18 +215,20 @@ pub(crate) fn delete_before(conn: &Connection, threshold_day: i64) -> rusqlite::
         "DELETE FROM stats_daily_totals WHERE day < ?1",
         [threshold_day],
     )?;
-    conn.execute(
-        "DELETE FROM stats_daily_dim WHERE day < ?1",
-        [threshold_day],
-    )?;
+    let mut daily_dim_stmt =
+        conn.prepare_cached("DELETE FROM stats_daily_dim WHERE dim = ?1 AND day < ?2")?;
+    for dim in ALL_DIMS {
+        daily_dim_stmt.execute(params![dim, threshold_day])?;
+    }
     conn.execute(
         "DELETE FROM stats_hourly_totals WHERE hour_ms < ?1",
         [threshold_ms],
     )?;
-    conn.execute(
-        "DELETE FROM stats_hourly_dim WHERE hour_ms < ?1",
-        [threshold_ms],
-    )?;
+    let mut hourly_dim_stmt =
+        conn.prepare_cached("DELETE FROM stats_hourly_dim WHERE dim = ?1 AND hour_ms < ?2")?;
+    for dim in ALL_DIMS {
+        hourly_dim_stmt.execute(params![dim, threshold_ms])?;
+    }
     Ok(())
 }
 
@@ -314,14 +328,16 @@ pub fn top(
 /// daily bucket per day from the oldest retained day through today for `All`.
 pub fn buckets(conn: &Connection, window: Window, now_ms: i64) -> rusqlite::Result<Vec<Bucket>> {
     let rollups = has_rollups(conn)?;
-    let (step, first, last, sql) = match window {
+    let (step, first, last, query_from, sql) = match window {
         Window::Last24h | Window::Last7d => {
             let hours = if window == Window::Last24h { 24 } else { 168 };
             let last = hour_start(now_ms);
+            let first = last - (hours - 1) * HOUR_MS;
             (
                 HOUR_MS,
-                last - (hours - 1) * HOUR_MS,
+                first,
                 last,
+                first,
                 "SELECT hour_ms, total, blocked FROM stats_hourly_totals WHERE hour_ms >= ?1",
             )
         }
@@ -340,7 +356,8 @@ pub fn buckets(conn: &Connection, window: Window, now_ms: i64) -> rusqlite::Resu
                 DAY_MS,
                 oldest * DAY_MS,
                 today * DAY_MS,
-                "SELECT day * 86400000, total, blocked FROM stats_daily_totals WHERE day * 86400000 >= ?1",
+                oldest,
+                "SELECT day * 86400000, total, blocked FROM stats_daily_totals WHERE day >= ?1",
             )
         }
     };
@@ -348,7 +365,7 @@ pub fn buckets(conn: &Connection, window: Window, now_ms: i64) -> rusqlite::Resu
     let mut counts: HashMap<i64, (u64, u64)> = HashMap::new();
     if rollups {
         let mut stmt = conn.prepare_cached(sql)?;
-        let rows = stmt.query_map([first], |row| {
+        let rows = stmt.query_map([query_from], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)? as u64,
@@ -555,5 +572,59 @@ mod tests {
         assert!(b.iter().all(|b| b.total == 0));
         assert_eq!(buckets(&conn, Window::Last7d, now).unwrap().len(), 168);
         assert_eq!(buckets(&conn, Window::All, now).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_stats_queries_use_primary_key_indexes() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_schema(&conn).unwrap();
+
+        for query in [
+            "EXPLAIN QUERY PLAN DELETE FROM stats_hourly_dim WHERE dim = 'client' AND hour_ms < 100",
+            "EXPLAIN QUERY PLAN DELETE FROM stats_daily_dim WHERE dim = 'client' AND day < 10",
+            "EXPLAIN QUERY PLAN SELECT day * 86400000, total, blocked FROM stats_daily_totals WHERE day >= 10",
+        ] {
+            let detail: String = conn.query_row(query, [], |row| row.get(3)).unwrap();
+            assert!(
+                detail.contains("SEARCH"),
+                "expected PK index search for `{query}`, got: {detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_prune_hourly_dim_and_delete_before_cover_all_dims() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_schema(&conn).unwrap();
+        let now_ms = 20_000 * DAY_MS;
+        let old_hour = now_ms - HOURLY_DIM_RETENTION_MS - HOUR_MS;
+        let fresh_hour = now_ms - HOUR_MS;
+        let old_day = day_index(now_ms) - 10;
+        let fresh_day = day_index(now_ms);
+
+        for dim in ALL_DIMS {
+            conn.execute(
+                "INSERT INTO stats_hourly_dim (dim, hour_ms, key, count) VALUES (?1, ?2, 'k', 1), (?1, ?3, 'k', 2)",
+                params![dim, old_hour, fresh_hour],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO stats_daily_dim (dim, day, key, count) VALUES (?1, ?2, 'k', 3), (?1, ?3, 'k', 4)",
+                params![dim, old_day, fresh_day],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(prune_hourly_dim(&conn, now_ms).unwrap(), ALL_DIMS.len());
+        let remaining_hourly: i64 = conn
+            .query_row("SELECT COUNT(*) FROM stats_hourly_dim", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_hourly, ALL_DIMS.len() as i64);
+
+        delete_before(&conn, fresh_day).unwrap();
+        let remaining_daily: i64 = conn
+            .query_row("SELECT COUNT(*) FROM stats_daily_dim", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_daily, ALL_DIMS.len() as i64);
     }
 }
