@@ -33,25 +33,27 @@ pub fn domain_policy(
         return DomainPolicy::Bypass;
     }
     if !config.blocked_services.is_empty() || !config.custom_services.is_empty() {
-        let domain = name.to_string();
         for id in &config.blocked_services {
-            if !config.is_paused(&PauseScope::Service(id.clone()), now)
+            if !config.service_pauses.get(id).is_some_and(|&t| t > now)
                 && let Some(service) = crate::services::service_by_id(id)
                 && service
                     .wildcards
                     .iter()
-                    .any(|pattern| crate::services::is_domain_in_wildcard(&domain, pattern))
+                    .any(|pattern| crate::services::name_matches_wildcard(name, pattern))
             {
                 return DomainPolicy::Service(service.name.into());
             }
         }
         for service in &config.custom_services {
             if service.enabled
-                && !config.is_paused(&PauseScope::Service(service.id.clone()), now)
+                && !config
+                    .service_pauses
+                    .get(&service.id)
+                    .is_some_and(|&t| t > now)
                 && service
                     .wildcards
                     .iter()
-                    .any(|pattern| crate::services::is_domain_in_wildcard(&domain, pattern))
+                    .any(|pattern| crate::services::name_matches_wildcard(name, pattern))
             {
                 return DomainPolicy::Service(service.name.clone());
             }

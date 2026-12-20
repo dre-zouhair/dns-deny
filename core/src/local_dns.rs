@@ -56,7 +56,9 @@ impl LocalDnsIndex {
                         record.value
                     )
                 })?;
-                entry.a.push(address);
+                if !entry.a.contains(&address) {
+                    entry.a.push(address);
+                }
             } else if record.record_type.eq_ignore_ascii_case("AAAA") {
                 if entry.cname.is_some() {
                     return Err(format!(
@@ -70,7 +72,9 @@ impl LocalDnsIndex {
                         record.value
                     )
                 })?;
-                entry.aaaa.push(address);
+                if !entry.aaaa.contains(&address) {
+                    entry.aaaa.push(address);
+                }
             } else {
                 return Err(format!(
                     "local DNS record {position}: unsupported record type {:?}",
@@ -83,6 +87,9 @@ impl LocalDnsIndex {
     }
 
     pub(crate) fn lookup(&self, query_name: &LowerName) -> Option<&LocalDnsEntry> {
+        if query_name.is_fqdn() {
+            return self.records.get(query_name);
+        }
         let mut normalized = query_name.clone();
         normalized.set_fqdn(true);
         self.records.get(&normalized)
@@ -179,5 +186,23 @@ mod tests {
         let index = LocalDnsIndex::build(&records).unwrap();
 
         assert!(index.lookup(&query_name("host-9999.example.")).is_some());
+    }
+
+    #[test]
+    fn deduplicates_a_and_aaaa_values() {
+        let index = LocalDnsIndex::build(&[
+            record("dup.example", "A", "192.0.2.1"),
+            record("dup.example.", "A", "192.0.2.1"),
+            record("dup.example", "A", "192.0.2.2"),
+            record("dup.example", "AAAA", "2001:0db8::1"),
+            record("dup.example.", "AAAA", "2001:db8::1"),
+        ])
+        .unwrap();
+        let entry = index.lookup(&query_name("dup.example.")).unwrap();
+        assert_eq!(
+            entry.a,
+            [Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2)]
+        );
+        assert_eq!(entry.aaaa, [Ipv6Addr::from_str("2001:db8::1").unwrap()]);
     }
 }

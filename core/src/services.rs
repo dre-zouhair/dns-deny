@@ -15,8 +15,11 @@ pub static BLOCKED_SERVICES: &[BlockedService] = &[
             "tiktok.com",
             "tiktokv.com",
             "tiktokcdn.com",
+            "tiktokcdn-us.com",
+            "tiktokcdn-eu.com",
             "byteoversea.com",
             "ibytedtos.com",
+            "ttwstatic.com",
             "muscdn.com",
             "musical.ly",
         ],
@@ -27,6 +30,9 @@ pub static BLOCKED_SERVICES: &[BlockedService] = &[
         description: "YouTube video platform and services",
         wildcards: &[
             "youtube.com",
+            "youtube-nocookie.com",
+            "youtubekids.com",
+            "youtubeeducation.com",
             "youtubei.googleapis.com",
             "ytimg.com",
             "ytimg.l.google.com",
@@ -43,10 +49,16 @@ pub static BLOCKED_SERVICES: &[BlockedService] = &[
         wildcards: &[
             "facebook.com",
             "facebook.net",
+            "fb.com",
+            "fb.me",
             "fbcdn.net",
             "fbsbx.com",
+            "messenger.com",
             "instagram.com",
             "cdninstagram.com",
+            "ig.me",
+            "threads.net",
+            "threads.com",
             "m.me",
         ],
     },
@@ -87,11 +99,77 @@ pub fn service_by_id(id: &str) -> Option<&'static BlockedService> {
     SERVICES_BY_ID.get(id).copied()
 }
 
+/// Normalizes a custom service wildcard entry by trimming whitespace, an
+/// optional leading `*.`, and trailing dots, lowercasing ASCII.
+pub fn normalize_wildcard(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_prefix = trimmed.strip_prefix("*.").unwrap_or(trimmed);
+    without_prefix.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Validates a custom service wildcard pattern as a non-empty domain suffix.
+pub fn validate_wildcard(raw: &str) -> Result<String, String> {
+    let normalized = normalize_wildcard(raw);
+    if normalized.is_empty() {
+        return Err("wildcard must not be empty".to_string());
+    }
+    if normalized.contains('*') || normalized.contains('/') || normalized.chars().any(char::is_whitespace) {
+        return Err(format!("invalid service wildcard '{raw}'"));
+    }
+    if normalized.len() > 253 {
+        return Err(format!("service wildcard '{raw}' exceeds 253 characters"));
+    }
+    for label in normalized.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(format!("invalid service wildcard '{raw}'"));
+        }
+    }
+    Ok(normalized)
+}
+
+/// Matches a parsed DNS `Name` against a domain wildcard suffix without
+/// allocating a `String`.
+pub fn name_matches_wildcard(name: &hickory_proto::rr::Name, wildcard: &str) -> bool {
+    let trimmed = wildcard.trim();
+    let w = trimmed
+        .strip_prefix("*.")
+        .unwrap_or(trimmed)
+        .trim_end_matches('.');
+    if w.is_empty() {
+        return false;
+    }
+    let mut name_labels = name.iter().rev();
+    for w_label in w.rsplit('.') {
+        let Some(n_label) = name_labels.next() else {
+            return false;
+        };
+        if !n_label.eq_ignore_ascii_case(w_label.as_bytes()) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Matches an exact domain or subdomain without allocations. Domain names
 /// arrive as ASCII/punycode, so ASCII case comparison is sufficient.
 pub fn is_domain_in_wildcard(domain: &str, wildcard: &str) -> bool {
     let d = domain.trim_end_matches('.');
-    let w = wildcard.trim_end_matches('.');
+    let w = wildcard
+        .trim()
+        .strip_prefix("*.")
+        .unwrap_or(wildcard.trim())
+        .trim_end_matches('.');
+
+    if w.is_empty() {
+        return false;
+    }
 
     if d.eq_ignore_ascii_case(w) {
         return true;
@@ -147,5 +225,40 @@ mod tests {
             assert_eq!(service_by_id(svc.id).map(|s| s.id), Some(svc.id));
         }
         assert!(service_by_id("not-a-service").is_none());
+    }
+
+    #[test]
+    fn test_added_domains_and_wildcard_validation() {
+        assert!(
+            service_by_id("youtube")
+                .unwrap()
+                .wildcards
+                .contains(&"youtube-nocookie.com")
+        );
+        assert!(
+            service_by_id("facebook")
+                .unwrap()
+                .wildcards
+                .contains(&"messenger.com")
+        );
+        assert!(
+            service_by_id("facebook")
+                .unwrap()
+                .wildcards
+                .contains(&"threads.net")
+        );
+        assert_eq!(normalize_wildcard(" *.Example.COM. "), "example.com");
+        assert_eq!(validate_wildcard("*.Example.COM.").unwrap(), "example.com");
+        assert!(validate_wildcard("").is_err());
+        assert!(validate_wildcard("*").is_err());
+        assert!(validate_wildcard("foo.*.example.com").is_err());
+        assert!(validate_wildcard("https://example.com").is_err());
+        assert!(validate_wildcard("bad label.com").is_err());
+
+        let name = hickory_proto::rr::Name::from_ascii("Sub.Example.COM.").unwrap();
+        assert!(name_matches_wildcard(&name, "*.example.com"));
+        assert!(name_matches_wildcard(&name, "example.com."));
+        assert!(!name_matches_wildcard(&name, "other.com"));
+        assert!(!name_matches_wildcard(&name, "ple.com"));
     }
 }

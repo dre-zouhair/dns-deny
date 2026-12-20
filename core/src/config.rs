@@ -549,6 +549,12 @@ impl Config {
 
         self.allowed_client_nets()?;
         self.validate_local_dns_records()?;
+        for service in &self.custom_services {
+            for wildcard in &service.wildcards {
+                crate::services::validate_wildcard(wildcard)
+                    .map_err(|error| format!("custom_services['{}']: {error}", service.id))?;
+            }
+        }
         crate::policy::ScheduleIndex::build(&self.device_schedules)?;
         build_device_pause_index(&self.device_pauses)?;
         let mut normalized_devices = std::collections::HashSet::new();
