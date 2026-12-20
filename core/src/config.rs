@@ -511,6 +511,14 @@ impl Config {
     /// Validates upstreams, bind addresses, credentials, resource limits, and
     /// logging paths before startup or configuration publication.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_and_build(true).map(|_| ())
+    }
+
+    pub(crate) fn validate_with_memory_check(&self, check_memory: bool) -> Result<(), String> {
+        self.validate_and_build(check_memory).map(|_| ())
+    }
+
+    fn validate_and_build(&self, check_memory: bool) -> Result<ValidatedConfig, String> {
         if !(1..=16).contains(&self.blocklist_fetch_concurrency) {
             return Err("blocklist_fetch_concurrency must be between 1 and 16".into());
         }
@@ -547,26 +555,32 @@ impl Config {
             ));
         }
 
-        self.allowed_client_nets()?;
-        self.validate_local_dns_records()?;
+        let allowed_client_nets = self.allowed_client_nets()?;
+        let local_dns = LocalDnsIndex::build(&self.local_dns_records)?;
         for service in &self.custom_services {
             for wildcard in &service.wildcards {
                 crate::services::validate_wildcard(wildcard)
                     .map_err(|error| format!("custom_services['{}']: {error}", service.id))?;
             }
         }
-        crate::policy::ScheduleIndex::build(&self.device_schedules)?;
-        build_device_pause_index(&self.device_pauses)?;
-        let mut normalized_devices = std::collections::HashSet::new();
+        let device_schedules = crate::policy::ScheduleIndex::build(&self.device_schedules)?;
+        let device_pauses = build_device_pause_index(&self.device_pauses)?;
+        let mut device_policies =
+            std::collections::HashMap::with_capacity(self.device_policies.len());
+        let mut mac_blocks = false;
         for (identifier, policy) in &self.device_policies {
-            if !normalized_devices.insert(normalize_device_identifier(identifier)) {
-                return Err("Duplicate policies for the same normalized device identifier".into());
-            }
+            let normalized = normalize_device_identifier(identifier);
             if !crate::policy::valid_device_identifier(identifier) {
                 return Err("Device policy requires a valid IP or MAC".into());
             }
             if !matches!(policy.as_str(), "block" | "whitelist") {
                 return Err("Device policy must be block or whitelist".into());
+            }
+            if policy == "block" && normalized.parse::<IpAddr>().is_err() {
+                mac_blocks = true;
+            }
+            if device_policies.insert(normalized, policy.clone()).is_some() {
+                return Err("Duplicate policies for the same normalized device identifier".into());
             }
         }
         for cidr in &self.api_trusted_proxy_cidrs {
@@ -597,15 +611,17 @@ impl Config {
             return Err("cache_l2_max_size_mb must be > 0".to_string());
         }
 
-        let available_mb = available_memory_mb();
-        if available_mb > 0 {
-            let threshold_mb = (available_mb as f64 * 0.75) as u64;
-            if self.cache_l2_max_size_mb > threshold_mb {
-                return Err(format!(
-                    "cache_l2_max_size_mb ({} MB) exceeds 75% of available system memory ({} MB). \
-                     Reduce cache_l2_max_size_mb or increase available memory.",
-                    self.cache_l2_max_size_mb, available_mb
-                ));
+        if check_memory {
+            let available_mb = available_memory_mb();
+            if available_mb > 0 {
+                let threshold_mb = (available_mb as f64 * 0.75) as u64;
+                if self.cache_l2_max_size_mb > threshold_mb {
+                    return Err(format!(
+                        "cache_l2_max_size_mb ({} MB) exceeds 75% of available system memory ({} MB). \
+                         Reduce cache_l2_max_size_mb or increase available memory.",
+                        self.cache_l2_max_size_mb, available_mb
+                    ));
+                }
             }
         }
 
@@ -685,7 +701,14 @@ impl Config {
             ));
         }
 
-        Ok(())
+        Ok(ValidatedConfig {
+            allowed_client_nets,
+            local_dns,
+            device_schedules,
+            device_pauses,
+            device_policies: Arc::new(device_policies),
+            mac_blocks,
+        })
     }
 
     /// `blocklist_urls` plus every enabled category's urls, excluding
@@ -825,6 +848,15 @@ impl<E: std::fmt::Display> std::fmt::Display for ConfigUpdateError<E> {
 }
 
 impl<E: std::fmt::Display + std::fmt::Debug> std::error::Error for ConfigUpdateError<E> {}
+
+struct ValidatedConfig {
+    allowed_client_nets: Vec<IpNet>,
+    local_dns: LocalDnsIndex,
+    device_schedules: crate::policy::ScheduleIndex,
+    device_pauses: std::collections::HashMap<String, i64>,
+    device_policies: Arc<std::collections::HashMap<String, String>>,
+    mac_blocks: bool,
+}
 
 /// Immutable config and precomputed indexes shared across a DNS request.
 pub struct RuntimeConfigSnapshot {
@@ -1081,23 +1113,22 @@ impl ConfigHandle {
 
         let current_snapshot = self.current.load();
         let expected_revision = current_snapshot.revision;
+        let previous_l2_mb = current_snapshot.config.cache_l2_max_size_mb;
         let mut candidate = (*current_snapshot.config).clone();
 
         let output = mutate(&mut candidate).map_err(ConfigUpdateError::Mutation)?;
         candidate.quarantine_legacy_ip_whitelists();
 
-        candidate
-            .validate()
-            .map_err(ConfigUpdateError::Validation)?;
-
-        let allowed_client_nets = candidate
-            .allowed_client_nets()
-            .map_err(ConfigUpdateError::Validation)?;
-        let local_dns = LocalDnsIndex::build(&candidate.local_dns_records)
-            .map_err(ConfigUpdateError::Validation)?;
-
-        let device_pauses = build_device_pause_index(&candidate.device_pauses)
-            .map_err(ConfigUpdateError::Validation)?;
+        // Only enforce MemAvailable when cache_l2_max_size_mb increases so
+        // transient memory dips do not block pause expiry or credential rotation.
+        let check_memory = candidate.cache_l2_max_size_mb > previous_l2_mb;
+        let (candidate, validated) = tokio::task::spawn_blocking(move || {
+            let validated = candidate.validate_and_build(check_memory)?;
+            Ok::<(Config, ValidatedConfig), String>((candidate, validated))
+        })
+        .await
+        .map_err(|e| ConfigUpdateError::Validation(format!("validation task failed: {e}")))?
+        .map_err(ConfigUpdateError::Validation)?;
 
         let new_revision = if let Some(ref store) = self.store {
             store
@@ -1112,15 +1143,12 @@ impl ConfigHandle {
         let new_snapshot = RuntimeConfigSnapshot {
             revision: new_revision,
             config: candidate_arc.clone(),
-            allowed_client_nets: allowed_client_nets.into(),
-            local_dns: Arc::new(local_dns),
-            device_policies: build_device_policy_index(&candidate_arc.device_policies),
-            device_pauses,
-            device_schedules: crate::policy::ScheduleIndex::build(&candidate_arc.device_schedules)
-                .map_err(ConfigUpdateError::Validation)?,
-            mac_blocks: candidate_arc.device_policies.iter().any(|(id, policy)| {
-                policy == "block" && normalize_device_identifier(id).parse::<IpAddr>().is_err()
-            }),
+            allowed_client_nets: validated.allowed_client_nets.into(),
+            local_dns: Arc::new(validated.local_dns),
+            device_policies: validated.device_policies,
+            device_pauses: validated.device_pauses,
+            device_schedules: validated.device_schedules,
+            mac_blocks: validated.mac_blocks,
         };
 
         self.current.store(Arc::new(new_snapshot));
@@ -1368,6 +1396,46 @@ mod config_handle_tests {
         let snap2 = handle.load_runtime();
         assert_eq!(snap2.revision(), 2);
         assert!(snap2.config().enforce_safesearch);
+    }
+
+    #[tokio::test]
+    async fn unrelated_update_succeeds_even_if_l2_cache_exceeds_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let store = ConfigStore::open(&db_path).unwrap();
+        let mut config = base_config();
+        // Force a value that would fail the MemAvailable check if re-run.
+        config.cache_l2_max_size_mb = u64::MAX / 2;
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO config_state (singleton, revision, config_toml, updated_at_unix)
+             VALUES (1, 1, ?1, 100);",
+            rusqlite::params![toml::to_string_pretty(&config).unwrap()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let handle = ConfigHandle::new_persistent(store, config, 1).unwrap();
+        // Unrelated mutation must not fail on memory check.
+        handle
+            .update("test:unrelated", |c| {
+                c.enforce_safesearch = true;
+                Ok::<_, String>(())
+            })
+            .await
+            .unwrap();
+        assert!(handle.load().enforce_safesearch);
+
+        // Increasing cache_l2_max_size_mb MUST still enforce the memory check.
+        let res = handle
+            .update("test:grow-cache", |c| {
+                c.cache_l2_max_size_mb += 1;
+                Ok::<_, String>(())
+            })
+            .await;
+        if available_memory_mb() > 0 {
+            assert!(matches!(res, Err(ConfigUpdateError::Validation(_))));
+        }
     }
 }
 

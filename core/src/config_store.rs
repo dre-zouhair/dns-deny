@@ -65,7 +65,14 @@ impl std::fmt::Display for ConfigStoreError {
 
 impl std::error::Error for ConfigStoreError {}
 
+fn is_in_memory(path: &Path) -> bool {
+    path.as_os_str() == ":memory:"
+}
+
 fn ensure_file_permissions(path: &Path) -> Result<(), ConfigStoreError> {
+    if is_in_memory(path) {
+        return Ok(());
+    }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -108,23 +115,22 @@ fn ensure_file_permissions(path: &Path) -> Result<(), ConfigStoreError> {
     Ok(())
 }
 
-fn open_connection(path: &Path) -> Result<rusqlite::Connection, ConfigStoreError> {
-    ensure_file_permissions(path)?;
-
-    let conn = rusqlite::Connection::open(path).map_err(|e| ConfigStoreError::Sqlite {
-        path: path.to_path_buf(),
-        message: e.to_string(),
-    })?;
-
-    conn.execute_batch(
-        "PRAGMA busy_timeout = 5000;
-         PRAGMA journal_mode = DELETE;
-         PRAGMA synchronous = FULL;",
-    )
+fn open_read_connection(path: &Path) -> Result<rusqlite::Connection, ConfigStoreError> {
+    let conn = if is_in_memory(path) {
+        rusqlite::Connection::open(path)
+    } else {
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    }
     .map_err(|e| ConfigStoreError::Sqlite {
         path: path.to_path_buf(),
         message: e.to_string(),
     })?;
+
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| ConfigStoreError::Sqlite {
+            path: path.to_path_buf(),
+            message: e.to_string(),
+        })?;
 
     let version: i64 = conn
         .query_row("PRAGMA user_version;", [], |row| row.get(0))
@@ -134,8 +140,52 @@ fn open_connection(path: &Path) -> Result<rusqlite::Connection, ConfigStoreError
         })?;
 
     match version {
+        1 => Ok(conn),
+        v => Err(ConfigStoreError::UnsupportedSchema {
+            path: path.to_path_buf(),
+            version: v,
+        }),
+    }
+}
+
+fn open_connection(path: &Path) -> Result<rusqlite::Connection, ConfigStoreError> {
+    ensure_file_permissions(path)?;
+
+    let mut conn = rusqlite::Connection::open(path).map_err(|e| ConfigStoreError::Sqlite {
+        path: path.to_path_buf(),
+        message: e.to_string(),
+    })?;
+
+    let pragmas = if is_in_memory(path) {
+        "PRAGMA busy_timeout = 5000;"
+    } else {
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = DELETE;
+         PRAGMA synchronous = FULL;"
+    };
+    conn.execute_batch(pragmas)
+        .map_err(|e| ConfigStoreError::Sqlite {
+            path: path.to_path_buf(),
+            message: e.to_string(),
+        })?;
+
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| ConfigStoreError::Sqlite {
+            path: path.to_path_buf(),
+            message: e.to_string(),
+        })?;
+
+    let version: i64 = tx
+        .query_row("PRAGMA user_version;", [], |row| row.get(0))
+        .map_err(|e| ConfigStoreError::Sqlite {
+            path: path.to_path_buf(),
+            message: e.to_string(),
+        })?;
+
+    match version {
         0 => {
-            conn.execute_batch(
+            tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS config_state (
                     singleton       INTEGER PRIMARY KEY CHECK (singleton = 1),
                     revision        INTEGER NOT NULL CHECK (revision >= 1),
@@ -148,8 +198,14 @@ fn open_connection(path: &Path) -> Result<rusqlite::Connection, ConfigStoreError
                 path: path.to_path_buf(),
                 message: e.to_string(),
             })?;
+            tx.commit().map_err(|e| ConfigStoreError::Sqlite {
+                path: path.to_path_buf(),
+                message: e.to_string(),
+            })?;
         }
-        1 => {}
+        1 => {
+            drop(tx);
+        }
         v => {
             return Err(ConfigStoreError::UnsupportedSchema {
                 path: path.to_path_buf(),
@@ -162,7 +218,7 @@ fn open_connection(path: &Path) -> Result<rusqlite::Connection, ConfigStoreError
 }
 
 fn load_current_sync(path: &Path) -> Result<Option<(Config, i64)>, ConfigStoreError> {
-    let conn = open_connection(path)?;
+    let conn = open_read_connection(path)?;
 
     let mut stmt = conn
         .prepare("SELECT revision, config_toml FROM config_state WHERE singleton = 1;")
@@ -240,7 +296,11 @@ fn update_config_sync(
     expected_revision: i64,
     reason: &'static str,
 ) -> Result<i64, ConfigStoreError> {
-    config.validate().map_err(ConfigStoreError::Validation)?;
+    // Callers check available memory only when cache_l2_max_size_mb increases;
+    // do not fail unrelated mutations during transient memory pressure.
+    config
+        .validate_with_memory_check(false)
+        .map_err(ConfigStoreError::Validation)?;
 
     let toml_str =
         toml::to_string_pretty(config).map_err(|e| ConfigStoreError::Serialize(e.to_string()))?;
@@ -522,5 +582,11 @@ mod tests {
 
         let meta = std::fs::metadata(&db_path).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn test_in_memory_store_skips_file_permissions() {
+        let store = ConfigStore::open(":memory:").unwrap();
+        assert_eq!(store.path(), Path::new(":memory:"));
     }
 }
