@@ -103,6 +103,94 @@ fn is_remote_source(url: &str) -> bool {
     !(url.starts_with('/') || url.starts_with("file://"))
 }
 
+fn is_disallowed_redirect_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                // CGNAT 100.64.0.0/10
+                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_redirect_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique local fc00::/7
+                || (seg0 & 0xfe00) == 0xfc00
+                // Link-local unicast fe80::/10
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn parse_url_ip(url: &reqwest::Url) -> Option<std::net::IpAddr> {
+    let host = url.host_str()?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    host.parse().ok()
+}
+
+fn is_loopback_host(url: &reqwest::Url) -> bool {
+    if let Some(ip) = parse_url_ip(url) {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+    }
+    url.host_str().is_some_and(|h| {
+        let h = h.trim_end_matches('.');
+        h.eq_ignore_ascii_case("localhost")
+            || h.get(h.len().saturating_sub(".localhost".len())..)
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".localhost"))
+    })
+}
+
+fn is_redirect_target_allowed(initial: Option<&reqwest::Url>, target: &reqwest::Url) -> bool {
+    if !matches!(target.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = target.host_str() else {
+        return false;
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if is_loopback_host(target) {
+        return initial.is_some_and(is_loopback_host);
+    }
+    if let Some(ip) = parse_url_ip(target) {
+        return !is_disallowed_redirect_ip(ip);
+    }
+    true
+}
+
+fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let initial = attempt.previous().first();
+        if !is_redirect_target_allowed(initial, attempt.url()) {
+            return attempt.error("redirect target blocked by SSRF policy");
+        }
+        attempt.follow()
+    })
+}
+
 /// Sniffs and parses blocklist bytes on the blocking pool -- a multi-MB list
 /// (or a gravity.db) takes long enough to parse that doing it inline would
 /// stall a runtime worker that also serves DNS. The buffer is handed back so
@@ -311,6 +399,7 @@ impl BlocklistUpdater {
             filter_engine,
             client: Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
+                .redirect(redirect_policy())
                 .build()
                 .unwrap_or_default(),
             sources: Mutex::new(sources),
@@ -2246,5 +2335,42 @@ mod import_security_tests {
             new.len(),
             new[0].pattern.len()
         ));
+    }
+
+    #[test]
+    fn redirect_policy_blocks_ssrf_targets() {
+        let public = reqwest::Url::parse("https://lists.example.com/list.txt").unwrap();
+        let loopback = reqwest::Url::parse("http://127.0.0.1:8080/list.txt").unwrap();
+
+        for blocked in [
+            "http://127.0.0.1/secret",
+            "http://0x7f000001/secret",
+            "http://[::1]/secret",
+            "http://[::ffff:127.0.0.1]/secret",
+            "http://localhost/secret",
+            "http://sub.localhost./secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/internal",
+            "http://172.16.0.1/internal",
+            "http://192.168.1.1/internal",
+            "http://100.64.0.1/internal",
+            "http://0.0.0.0/internal",
+            "http://[fc00::1]/internal",
+            "http://[fe80::1]/internal",
+            "file:///etc/passwd",
+        ] {
+            let target = reqwest::Url::parse(blocked).unwrap();
+            assert!(
+                !is_redirect_target_allowed(Some(&public), &target),
+                "expected {blocked} to be blocked from public origin"
+            );
+        }
+
+        let allowed_public = reqwest::Url::parse("https://cdn.example.net/list.txt").unwrap();
+        assert!(is_redirect_target_allowed(Some(&public), &allowed_public));
+        assert!(is_redirect_target_allowed(Some(&loopback), &loopback));
+        // Loopback initial URL must still not redirect to link-local/private non-loopback.
+        let metadata = reqwest::Url::parse("http://169.254.169.254/latest/meta-data/").unwrap();
+        assert!(!is_redirect_target_allowed(Some(&loopback), &metadata));
     }
 }
