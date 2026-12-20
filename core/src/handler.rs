@@ -146,6 +146,95 @@ mod tests {
     }
 
     #[test]
+    fn standard_lookup_enforces_dnssec_proofs_and_strips_unverified_records() {
+        use hickory_proto::dnssec::Proof;
+        use hickory_proto::op::Query;
+        use hickory_proto::rr::rdata::A;
+        use hickory_resolver::lookup::Lookup;
+
+        let name = Name::from_ascii("example.com.").unwrap();
+        let query = Query::query(name.clone(), RecordType::A);
+        let mut secure = Record::from_rdata(
+            name.clone(),
+            60,
+            hickory_proto::rr::RData::A(A::new(192, 0, 2, 1)),
+        );
+        secure.proof = Proof::Secure;
+        let mut bogus_additional = Record::from_rdata(
+            name.clone(),
+            60,
+            hickory_proto::rr::RData::A(A::new(192, 0, 2, 2)),
+        );
+        bogus_additional.proof = Proof::Bogus;
+
+        let mut lookup = Lookup::new_with_max_ttl(query.clone(), [secure]);
+        lookup.extend_additionals([bogus_additional]);
+        let ans = standard_lookup_answer(Ok(lookup), true).unwrap();
+        assert!(ans.authenticated_data);
+        assert!(ans.additionals.is_empty());
+
+        // Indeterminate answer with forged AD must fail when DNSSEC validation is enabled.
+        let unverified = Record::from_rdata(
+            name.clone(),
+            60,
+            hickory_proto::rr::RData::A(A::new(192, 0, 2, 3)),
+        );
+        let mut forged = Lookup::new_with_max_ttl(query, [unverified]);
+        forged.extend_authorities([]);
+        assert!(standard_lookup_answer(Ok(forged), true).is_err());
+
+        // When validation is disabled, unverified answers pass with AD cleared.
+        let unverified = Record::from_rdata(
+            name,
+            60,
+            hickory_proto::rr::RData::A(A::new(192, 0, 2, 3)),
+        );
+        let lookup = Lookup::new_with_max_ttl(
+            Query::query(Name::from_ascii("example.com.").unwrap(), RecordType::A),
+            [unverified],
+        );
+        let ans = standard_lookup_answer(Ok(lookup), false).unwrap();
+        assert!(!ans.authenticated_data);
+        assert_eq!(ans.answers.len(), 1);
+    }
+
+    #[test]
+    fn standard_lookup_preserves_soa_when_authorities_omit_it() {
+        use hickory_proto::op::Query;
+        use hickory_proto::rr::rdata::SOA;
+        use hickory_resolver::net::NoRecords;
+
+        let soa = Record::from_rdata(
+            Name::from_ascii("example.com.").unwrap(),
+            60,
+            SOA::new(
+                Name::from_ascii("ns.example.com.").unwrap(),
+                Name::from_ascii("hostmaster.example.com.").unwrap(),
+                1,
+                3600,
+                600,
+                86_400,
+                30,
+            ),
+        );
+        let mut no_records = NoRecords::new(
+            Query::query(Name::from_ascii("missing.example.com.").unwrap(), RecordType::A),
+            ResponseCode::NXDomain,
+        );
+        no_records.soa = Some(Box::new(soa));
+        let ans = standard_lookup_answer(
+            Err(NetError::Dns(DnsError::NoRecordsFound(no_records))),
+            false,
+        )
+        .unwrap();
+        assert_eq!(ans.response_code, ResponseCode::NXDomain);
+        assert!(!ans.authenticated_data);
+        assert_eq!(ans.authorities.len(), 1);
+        assert_eq!(ans.authorities[0].record_type(), RecordType::SOA);
+        assert_eq!(ans.negative_ttl, Some(30));
+    }
+
+    #[test]
     fn test_auto_blockable_rejects_private_and_single_label_names() {
         use std::str::FromStr;
         let blockable = |s: &str| is_auto_blockable(&Name::from_str(s).unwrap());
@@ -680,7 +769,7 @@ impl DnsHandler {
         if let Some(msg) = iterative_resolved_msg {
             let answer = UpstreamAnswer {
                 response_code: msg.metadata.response_code,
-                authenticated_data: msg.metadata.authentic_data,
+                authenticated_data: dnssec_validation && msg.metadata.authentic_data,
                 negative_ttl: authoritative_negative_ttl(&msg.authorities),
                 answers: msg.answers.clone(),
                 authorities: msg.authorities.clone(),
@@ -703,37 +792,9 @@ impl DnsHandler {
             ));
         }
 
-        match self.resolver.lookup(name.clone(), query_type).await {
-            Ok(lookup) => Ok((
-                UpstreamAnswer {
-                    response_code: lookup.message().response_code,
-                    authenticated_data: dnssec_validation
-                        && lookup.message().metadata.authentic_data,
-                    negative_ttl: authoritative_negative_ttl(lookup.authorities()),
-                    answers: lookup.answers().to_vec(),
-                    authorities: lookup.authorities().to_vec(),
-                    additionals: lookup.additionals().to_vec(),
-                },
-                "Standard Upstreams".to_string(),
-            )),
-            // Hickory represents NXDOMAIN and NODATA as errors. Preserve their rcode
-            // and SOA for negative caching; only resolution failures become SERVFAIL.
-            Err(NetError::Dns(DnsError::NoRecordsFound(no_records))) => Ok((
-                UpstreamAnswer {
-                    response_code: no_records.response_code,
-                    authenticated_data: false,
-                    negative_ttl: no_records.negative_ttl,
-                    answers: Vec::new(),
-                    authorities: no_records
-                        .authorities
-                        .map(|a| a.to_vec())
-                        .unwrap_or_default(),
-                    additionals: Vec::new(),
-                },
-                "Standard Upstreams".to_string(),
-            )),
-            Err(e) => Err(format!("{:?}", e)),
-        }
+        let result = self.resolver.lookup(name.clone(), query_type).await;
+        standard_lookup_answer(result, dnssec_validation)
+            .map(|answer| (answer, "Standard Upstreams".to_string()))
     }
 
     async fn reject_content<R: ResponseHandler>(
@@ -1016,6 +1077,76 @@ fn is_auto_blockable(name: &hickory_proto::rr::Name) -> bool {
     }
     let second = labels[labels.len() - 2];
     !(tld.eq_ignore_ascii_case(b"arpa") && second.eq_ignore_ascii_case(b"home"))
+}
+
+fn standard_lookup_answer(
+    result: Result<hickory_resolver::lookup::Lookup, NetError>,
+    dnssec_validation: bool,
+) -> Result<UpstreamAnswer, String> {
+    match result {
+        Ok(lookup) => {
+            let message = hickory_proto::op::Message::from(lookup);
+            let message = if dnssec_validation {
+                crate::dnssec::enforce_proofs(message)
+                    .map_err(|e| format!("DNSSEC validation failed: {e}"))?
+            } else {
+                message
+            };
+            Ok(UpstreamAnswer {
+                response_code: message.metadata.response_code,
+                authenticated_data: dnssec_validation && message.metadata.authentic_data,
+                negative_ttl: authoritative_negative_ttl(&message.authorities),
+                answers: message.answers,
+                authorities: message.authorities,
+                additionals: message.additionals,
+            })
+        }
+        // Hickory represents NXDOMAIN and NODATA as errors. Preserve their rcode
+        // and SOA for negative caching; only resolution failures become SERVFAIL.
+        Err(NetError::Dns(DnsError::NoRecordsFound(no_records))) => {
+            let provided_negative_ttl = no_records.negative_ttl;
+            if dnssec_validation {
+                let message = crate::dnssec::validated_message(Err(NetError::Dns(
+                    DnsError::NoRecordsFound(no_records),
+                )))
+                .map_err(|e| format!("DNSSEC validation failed: {e}"))?;
+                Ok(UpstreamAnswer {
+                    response_code: message.metadata.response_code,
+                    authenticated_data: message.metadata.authentic_data,
+                    negative_ttl: provided_negative_ttl
+                        .or_else(|| authoritative_negative_ttl(&message.authorities)),
+                    answers: message.answers,
+                    authorities: message.authorities,
+                    additionals: message.additionals,
+                })
+            } else {
+                let mut authorities = no_records
+                    .authorities
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default();
+                if let Some(soa) = no_records.soa {
+                    let soa_record = soa.into_record_of_rdata();
+                    if !authorities.iter().any(|r| {
+                        r.record_type() == RecordType::SOA
+                            && r.name == soa_record.name
+                            && r.data == soa_record.data
+                    }) {
+                        authorities.push(soa_record);
+                    }
+                }
+                Ok(UpstreamAnswer {
+                    response_code: no_records.response_code,
+                    authenticated_data: false,
+                    negative_ttl: provided_negative_ttl
+                        .or_else(|| authoritative_negative_ttl(&authorities)),
+                    answers: Vec::new(),
+                    authorities,
+                    additionals: Vec::new(),
+                })
+            }
+        }
+        Err(e) => Err(format!("{:?}", e)),
+    }
 }
 
 fn is_sinkhole_record(record: &Record) -> bool {
