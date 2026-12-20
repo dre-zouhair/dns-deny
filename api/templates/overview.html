@@ -12,7 +12,7 @@
   {% for point in timeline %}{% if point.total > ns.max_total %}{% set ns.max_total = point.total %}{% endif %}{% endfor %}
   {% set chart_max = ns.max_total if ns.max_total > 0 else 1 %}
   {% set chart_mid = chart_max // 2 %}
-  <svg class="ui-chart" viewBox="-24 0 824 236" role="img" aria-label="Total and blocked queries over time" aria-describedby="traffic-chart-legend">
+  <svg class="ui-chart" viewBox="-44 0 844 236" role="img" aria-label="Total and blocked queries over time" aria-describedby="traffic-chart-legend">
     <desc>Line chart showing {{ timeline|length }} time buckets in the {{ window }} window. Peak bucket: {{ chart_max|number }} total queries. Overall: {{ stats.total_queries|number }} total, {{ stats.blocked_queries|number }} blocked ({{ rate }}%).</desc>
     <g class="chart-grid"><path d="M40 20H780M40 65H780M40 110H780M40 155H780M40 200H780"/></g>
     <g class="chart-axis-labels" aria-hidden="true">

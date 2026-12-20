@@ -693,6 +693,8 @@ fn is_disallowed_blocklist_ip(ip: IpAddr) -> bool {
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || v4.is_documentation()
+                // "This host on this network" 0.0.0.0/8
+                || octets[0] == 0
                 // CGNAT 100.64.0.0/10
                 || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
         }
@@ -704,6 +706,8 @@ fn is_disallowed_blocklist_ip(ip: IpAddr) -> bool {
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
+                // Deprecated IPv4-compatible addresses (::a.b.c.d)
+                || v6.to_ipv4().is_some()
                 // Unique local fc00::/7
                 || (seg0 & 0xfe00) == 0xfc00
                 // Link-local unicast fe80::/10
@@ -871,7 +875,9 @@ mod tests {
             "http://169.254.169.254/latest/meta-data/",
             "http://100.64.0.1/list.txt",
             "http://0.0.0.0/list.txt",
+            "http://0.1.2.3/list.txt",
             "http://[::]/list.txt",
+            "http://[::127.0.0.1]/list.txt",
             "http://[fc00::1]/list.txt",
             "http://[fd12:3456::1]/list.txt",
             "http://[fe80::1]/list.txt",
