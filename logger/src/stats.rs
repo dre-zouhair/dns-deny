@@ -12,8 +12,6 @@
 //!
 //! Partitions that predate the rollups are folded in once by [`backfill`].
 
-use crate::LogEntry;
-use filter::FilterVerdict;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::HashMap;
 use std::path::Path;
@@ -116,28 +114,35 @@ fn day_index(ms: i64) -> i64 {
     ms.div_euclid(DAY_MS)
 }
 
-pub(crate) fn entry_ms(entry: &LogEntry) -> i64 {
-    entry
-        .timestamp
-        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
+/// Pre-formatted fields shared between the raw log row insert and rollup
+/// aggregation so each flush formats IP/qtype once and borrows strings without
+/// per-dimension cloning.
+pub(crate) struct PreparedEntry<'a> {
+    pub(crate) ms: i64,
+    pub(crate) day: i64,
+    pub(crate) name: &'a str,
+    pub(crate) client_ip: &'a str,
+    pub(crate) qtype: &'a str,
+    pub(crate) resolver: &'a str,
+    pub(crate) blocked: bool,
 }
 
 /// Folds a batch into the rollup tables. Aggregates in memory first so each
 /// distinct (bucket, dimension, value) costs one upsert per batch, not one
 /// per entry.
-pub(crate) fn record_batch(tx: &Transaction, entries: &[LogEntry]) -> rusqlite::Result<()> {
+pub(crate) fn record_prepared_batch(
+    tx: &Transaction,
+    entries: &[PreparedEntry<'_>],
+) -> rusqlite::Result<()> {
     let mut hourly_totals: HashMap<i64, (i64, i64)> = HashMap::new();
     let mut daily_totals: HashMap<i64, (i64, i64)> = HashMap::new();
-    let mut hourly_dim: HashMap<(&'static str, i64, String), i64> = HashMap::new();
-    let mut daily_dim: HashMap<(&'static str, i64, String), i64> = HashMap::new();
+    let mut hourly_dim: HashMap<(&'static str, i64, &str), i64> = HashMap::new();
+    let mut daily_dim: HashMap<(&'static str, i64, &str), i64> = HashMap::new();
 
     for entry in entries {
-        let ms = entry_ms(entry);
-        let hour = hour_start(ms);
-        let day = day_index(ms);
-        let blocked = entry.verdict == FilterVerdict::Block;
+        let hour = hour_start(entry.ms);
+        let day = entry.day;
+        let blocked = entry.blocked;
 
         for (bucket, map) in [(hour, &mut hourly_totals), (day, &mut daily_totals)] {
             let counts = map.entry(bucket).or_default();
@@ -151,13 +156,13 @@ pub(crate) fn record_batch(tx: &Transaction, entries: &[LogEntry]) -> rusqlite::
             DIM_ALLOWED_DOMAIN
         };
         let dims = [
-            (domain_dim, entry.name.clone()),
-            (DIM_CLIENT, entry.client_ip.to_string()),
-            (DIM_QTYPE, entry.qtype.to_string()),
-            (DIM_RESOLVER, entry.resolver.to_string()),
+            (domain_dim, entry.name),
+            (DIM_CLIENT, entry.client_ip),
+            (DIM_QTYPE, entry.qtype),
+            (DIM_RESOLVER, entry.resolver),
         ];
         for (dim, key) in dims {
-            *hourly_dim.entry((dim, hour, key.clone())).or_default() += 1;
+            *hourly_dim.entry((dim, hour, key)).or_default() += 1;
             *daily_dim.entry((dim, day, key)).or_default() += 1;
         }
     }

@@ -3,7 +3,7 @@ use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::RecordType;
 use rusqlite::Connection;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -363,6 +363,43 @@ fn push_batch_entry(
     batch.len() >= MAX_BATCH_ENTRIES
 }
 
+/// Tracks DDL already committed on the current worker connection so steady-state
+/// flushes skip redundant `CREATE TABLE/INDEX IF NOT EXISTS` and schema checks.
+#[derive(Default)]
+struct FlushCache {
+    created_days: HashSet<i64>,
+    schema_ready: bool,
+}
+
+struct WorkerState {
+    conn: Connection,
+    cache: FlushCache,
+}
+
+fn verdict_as_str(verdict: FilterVerdict) -> &'static str {
+    match verdict {
+        FilterVerdict::Allow => "Allow",
+        FilterVerdict::Block => "Block",
+        FilterVerdict::Pass => "Pass",
+    }
+}
+
+fn partition_table_name(day: i64) -> String {
+    let date =
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(day.saturating_mul(stats::DAY_MS))
+            .map(|dt| dt.format("%Y_%m_%d").to_string())
+            .unwrap_or_else(|| "1970_01_01".to_string());
+    format!("logs_{date}")
+}
+
+fn entry_epoch_ms(entry: &LogEntry) -> i64 {
+    entry
+        .timestamp
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
 async fn run_worker(
     db_path: PathBuf,
     rx: Arc<Mutex<Receiver<LogEntry>>>,
@@ -370,11 +407,14 @@ async fn run_worker(
     dropped_count: Arc<AtomicU64>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut conn = Some(
-        tokio::task::spawn_blocking(move || -> rusqlite::Result<Connection> {
+    let mut state = Some(
+        tokio::task::spawn_blocking(move || -> rusqlite::Result<WorkerState> {
             let conn = Connection::open(&db_path)?;
             apply_pragmas(&conn)?;
-            Ok(conn)
+            Ok(WorkerState {
+                conn,
+                cache: FlushCache::default(),
+            })
         })
         .await??,
     );
@@ -403,7 +443,7 @@ async fn run_worker(
                         )
                     };
                     if full {
-                        flush(&mut conn, &batch).await?;
+                        flush(&mut state, &batch).await?;
                     }
                 }
                 None => break,
@@ -415,12 +455,12 @@ async fn run_worker(
             }
             _ = ticker.tick() => {
                 if !batch.lock().await.is_empty() {
-                    flush(&mut conn, &batch).await?;
+                    flush(&mut state, &batch).await?;
                 }
                 let now_ms = now_epoch_ms();
                 let hour = now_ms / stats::HOUR_MS;
                 if last_pruned_hour != Some(hour) {
-                    with_conn(&mut conn, move |c| stats::prune_hourly_dim(c, now_ms)).await?;
+                    with_state(&mut state, move |s| stats::prune_hourly_dim(&s.conn, now_ms)).await?;
                     last_pruned_hour = Some(hour);
                 }
             }
@@ -439,11 +479,11 @@ async fn run_worker(
             )
         };
         if full {
-            flush(&mut conn, &batch).await?;
+            flush(&mut state, &batch).await?;
         }
     }
 
-    flush(&mut conn, &batch).await
+    flush(&mut state, &batch).await
 }
 
 fn now_epoch_ms() -> i64 {
@@ -454,37 +494,37 @@ fn now_epoch_ms() -> i64 {
 }
 
 /// Runs blocking SQLite work on the blocking pool rather than on a runtime
-/// worker that also serves DNS. The connection is moved in and handed back;
-/// if the closure panics it is lost, the worker errors out, and the
-/// supervisor restarts it with a fresh connection.
-async fn with_conn<T, F>(
-    conn: &mut Option<Connection>,
+/// worker that also serves DNS. The connection and DDL cache are moved in and
+/// handed back; if the closure panics they are lost, the worker errors out, and
+/// the supervisor restarts it with a fresh connection and cache.
+async fn with_state<T, F>(
+    state: &mut Option<WorkerState>,
     f: F,
 ) -> Result<T, Box<dyn std::error::Error + Send + Sync>>
 where
     T: Send + 'static,
-    F: FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+    F: FnOnce(&mut WorkerState) -> rusqlite::Result<T> + Send + 'static,
 {
-    let mut owned = conn.take().ok_or("logger database connection was lost")?;
+    let mut owned = state.take().ok_or("logger database connection was lost")?;
     let (owned, result) = tokio::task::spawn_blocking(move || {
         let result = f(&mut owned);
         (owned, result)
     })
     .await?;
-    *conn = Some(owned);
+    *state = Some(owned);
     Ok(result?)
 }
 
 /// Flushes the pending batch. On failure the entries stay in `batch` (see
 /// `flush_batch`), so the supervisor's restart retries them.
 async fn flush(
-    conn: &mut Option<Connection>,
+    state: &mut Option<WorkerState>,
     batch: &Arc<Mutex<Vec<LogEntry>>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let batch = batch.clone();
-    with_conn(conn, move |c| {
+    with_state(state, move |s| {
         let mut batch_lock = batch.blocking_lock();
-        flush_batch(&mut batch_lock, c)
+        flush_batch(&mut batch_lock, &mut s.conn, &mut s.cache)
     })
     .await
 }
@@ -495,42 +535,68 @@ async fn flush(
 pub fn persist_entries_blocking(db_path: &Path, entries: &[LogEntry]) -> rusqlite::Result<()> {
     initialize_database(db_path)?;
     let mut conn = Connection::open(db_path)?;
+    let mut cache = FlushCache::default();
     let mut batch = entries.to_vec();
-    flush_batch(&mut batch, &mut conn)
+    flush_batch(&mut batch, &mut conn, &mut cache)
 }
 
-fn flush_batch(batch: &mut Vec<LogEntry>, conn: &mut Connection) -> Result<(), rusqlite::Error> {
+fn flush_batch(
+    batch: &mut Vec<LogEntry>,
+    conn: &mut Connection,
+    cache: &mut FlushCache,
+) -> Result<(), rusqlite::Error> {
     if batch.is_empty() {
         return Ok(());
     }
 
-    // Group by UTC day without draining the batch: a failed transaction must
-    // leave every entry available for retry.
-    let mut groups: HashMap<String, Vec<&LogEntry>> = HashMap::new();
-    for entry in batch.iter() {
-        let datetime: chrono::DateTime<chrono::Utc> = entry.timestamp.into();
-        let partition = datetime.format("%Y_%m_%d").to_string();
-        groups.entry(partition).or_default().push(entry);
+    // Format per-entry strings once and group by UTC day index without
+    // draining the batch: a failed transaction must leave every entry
+    // available for retry.
+    let mut formatted: Vec<(i64, i64, String, String)> = Vec::with_capacity(batch.len());
+    let mut groups: HashMap<i64, Vec<usize>> = HashMap::new();
+    for (idx, entry) in batch.iter().enumerate() {
+        let ms = entry_epoch_ms(entry);
+        let day = ms.div_euclid(stats::DAY_MS);
+        formatted.push((ms, day, entry.client_ip.to_string(), entry.qtype.to_string()));
+        groups.entry(day).or_default().push(idx);
     }
 
-    let tx = conn.transaction()?;
-    for (partition, entries) in groups {
-        let table_name = format!("logs_{}", partition);
+    let prepared: Vec<stats::PreparedEntry<'_>> = batch
+        .iter()
+        .zip(formatted.iter())
+        .map(|(entry, (ms, day, ip, qtype))| stats::PreparedEntry {
+            ms: *ms,
+            day: *day,
+            name: entry.name.as_str(),
+            client_ip: ip.as_str(),
+            qtype: qtype.as_str(),
+            resolver: entry.resolver.as_ref(),
+            blocked: entry.verdict == FilterVerdict::Block,
+        })
+        .collect();
 
-        tx.execute_batch(&format!(
-            "CREATE TABLE IF NOT EXISTS {table_name} (
-                timestamp INTEGER NOT NULL,
-                client_ip TEXT NOT NULL,
-                name TEXT NOT NULL,
-                qtype TEXT NOT NULL,
-                response_code TEXT NOT NULL,
-                duration_ns INTEGER NOT NULL,
-                verdict TEXT NOT NULL,
-                resolver TEXT NOT NULL DEFAULT 'Unknown'
-            );
-            {}",
-            partition_indexes_sql(&table_name)
-        ))?;
+    let tx = conn.transaction()?;
+    let mut newly_created_days = Vec::new();
+    for (day, indices) in groups {
+        let table_name = partition_table_name(day);
+
+        if !cache.created_days.contains(&day) {
+            tx.execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS {table_name} (
+                    timestamp INTEGER NOT NULL,
+                    client_ip TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    qtype TEXT NOT NULL,
+                    response_code TEXT NOT NULL,
+                    duration_ns INTEGER NOT NULL,
+                    verdict TEXT NOT NULL,
+                    resolver TEXT NOT NULL DEFAULT 'Unknown'
+                );
+                {}",
+                partition_indexes_sql(&table_name)
+            ))?;
+            newly_created_days.push(day);
+        }
 
         let mut stmt = tx.prepare_cached(&format!(
             "INSERT INTO {} (timestamp, client_ip, name, qtype, response_code, duration_ns, verdict, resolver)
@@ -538,32 +604,30 @@ fn flush_batch(batch: &mut Vec<LogEntry>, conn: &mut Connection) -> Result<(), r
             table_name
         ))?;
 
-        for entry in entries {
-            let timestamp_ms = entry
-                .timestamp
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as i64;
-            let ip_str = entry.client_ip.to_string();
-            let qtype_str = entry.qtype.to_string();
+        for idx in indices {
+            let entry = &batch[idx];
+            let p = &prepared[idx];
             let rcode_str = entry.response_code.to_string();
-            let verdict_str = format!("{:?}", entry.verdict);
 
             stmt.execute((
-                timestamp_ms,
-                ip_str,
-                entry.name.as_str(),
-                qtype_str,
+                p.ms,
+                p.client_ip,
+                p.name,
+                p.qtype,
                 rcode_str,
                 entry.duration_ns as i64,
-                verdict_str,
-                entry.resolver.as_ref(),
+                verdict_as_str(entry.verdict),
+                p.resolver,
             ))?;
         }
     }
-    stats::create_schema(&tx)?;
-    stats::record_batch(&tx, batch)?;
+    if !cache.schema_ready {
+        stats::create_schema(&tx)?;
+    }
+    stats::record_prepared_batch(&tx, &prepared)?;
     tx.commit()?;
+    cache.schema_ready = true;
+    cache.created_days.extend(newly_created_days);
     batch.clear();
 
     Ok(())
@@ -778,12 +842,15 @@ mod tests {
         let db_path = dir.path().join("test.db");
 
         let mut conn = Connection::open(&db_path).unwrap();
+        let mut cache = FlushCache::default();
         let mut seed_batch = vec![sample_entry("seed.com")];
-        flush_batch(&mut seed_batch, &mut conn).unwrap();
+        flush_batch(&mut seed_batch, &mut conn, &mut cache).unwrap();
         assert!(
             seed_batch.is_empty(),
             "a successful flush must clear the batch"
         );
+        assert!(cache.schema_ready);
+        assert_eq!(cache.created_days.len(), 1);
         drop(conn);
 
         // Re-open read-only: the transaction inside flush_batch will fail
@@ -792,10 +859,15 @@ mod tests {
             Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .unwrap();
 
+        let mut ro_cache = FlushCache::default();
         let mut batch = vec![sample_entry("a.com"), sample_entry("b.com")];
-        let result = flush_batch(&mut batch, &mut ro_conn);
+        let result = flush_batch(&mut batch, &mut ro_conn, &mut ro_cache);
 
         assert!(result.is_err(), "expected the read-only flush to fail");
+        assert!(
+            !ro_cache.schema_ready && ro_cache.created_days.is_empty(),
+            "failed flush must not populate DDL cache"
+        );
         assert_eq!(
             batch.len(),
             2,
@@ -841,7 +913,7 @@ mod tests {
         // Ensure timestamp is strictly >= rollup_start_ms even on fast clocks.
         live_batch[0].timestamp =
             SystemTime::UNIX_EPOCH + Duration::from_millis((first_start + 10) as u64);
-        flush_batch(&mut live_batch, &mut conn).unwrap();
+        flush_batch(&mut live_batch, &mut conn, &mut FlushCache::default()).unwrap();
         drop(conn);
 
         // Re-initializing must preserve the original rollup_start_ms.
@@ -876,7 +948,7 @@ mod tests {
         let mut conn = Connection::open(&db_path).unwrap();
 
         let mut batch = vec![sample_entry("indexed.com")];
-        flush_batch(&mut batch, &mut conn).unwrap();
+        flush_batch(&mut batch, &mut conn, &mut FlushCache::default()).unwrap();
 
         let table: String = conn
             .query_row(
@@ -1099,5 +1171,16 @@ mod tests {
         assert!(keys.contains(&"rollup_start_ms".to_string()));
         assert!(keys.contains(&recent_marker));
         assert!(!keys.contains(&"backfilled:logs_2000_01_01".to_string()));
+    }
+
+    #[test]
+    fn test_verdict_as_str_matches_debug() {
+        for verdict in [
+            FilterVerdict::Allow,
+            FilterVerdict::Block,
+            FilterVerdict::Pass,
+        ] {
+            assert_eq!(verdict_as_str(verdict), format!("{verdict:?}"));
+        }
     }
 }
