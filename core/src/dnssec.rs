@@ -20,11 +20,18 @@ pub(crate) fn validated_message(
             let mut message = Message::response(0, hickory_proto::op::OpCode::Query);
             message.metadata.response_code = records.response_code;
             message.add_query(*records.query);
-            if let Some(soa) = records.soa {
-                message.add_authority(soa.into_record_of_rdata());
-            }
             if let Some(authorities) = records.authorities {
                 message.authorities.extend(authorities.iter().cloned());
+            }
+            if let Some(soa) = records.soa {
+                let soa_record = soa.into_record_of_rdata();
+                if !message.authorities.iter().any(|r| {
+                    r.record_type() == RecordType::SOA
+                        && r.name == soa_record.name
+                        && r.data == soa_record.data
+                }) {
+                    message.add_authority(soa_record);
+                }
             }
             DnsResponse::from_message(message)?
         }
@@ -84,6 +91,58 @@ pub(crate) fn enforce_proofs(mut message: Message) -> Result<Message, NetError> 
 mod tests {
     use super::*;
     use hickory_proto::rr::{Name, RData, Record, rdata::A};
+
+    #[test]
+    fn validated_message_deduplicates_soa_on_nxdomain() {
+        use hickory_proto::op::Query;
+        use hickory_proto::rr::rdata::SOA;
+        use hickory_resolver::net::NoRecords;
+
+        let mut soa = Record::from_rdata(
+            Name::from_ascii("example.").unwrap(),
+            60,
+            SOA::new(
+                Name::from_ascii("ns.example.").unwrap(),
+                Name::from_ascii("hostmaster.example.").unwrap(),
+                1,
+                3600,
+                600,
+                86_400,
+                30,
+            ),
+        );
+        soa.proof = Proof::Secure;
+
+        let mut dup = NoRecords::new(
+            Query::query(Name::from_ascii("missing.example.").unwrap(), RecordType::A),
+            ResponseCode::NXDomain,
+        );
+        dup.soa = Some(Box::new(soa.clone()));
+        dup.authorities = Some(std::sync::Arc::from([soa.clone().into_record_of_rdata()]));
+
+        let message = validated_message(Err(NetError::Dns(DnsError::NoRecordsFound(dup)))).unwrap();
+        let soa_count = message
+            .authorities
+            .iter()
+            .filter(|r| r.record_type() == RecordType::SOA)
+            .count();
+        assert_eq!(soa_count, 1);
+
+        // Still adds SOA when authorities omits it.
+        let mut omitted = NoRecords::new(
+            Query::query(Name::from_ascii("missing.example.").unwrap(), RecordType::A),
+            ResponseCode::NXDomain,
+        );
+        omitted.soa = Some(Box::new(soa));
+        let message =
+            validated_message(Err(NetError::Dns(DnsError::NoRecordsFound(omitted)))).unwrap();
+        let soa_count = message
+            .authorities
+            .iter()
+            .filter(|r| r.record_type() == RecordType::SOA)
+            .count();
+        assert_eq!(soa_count, 1);
+    }
 
     #[test]
     fn unverified_optional_records_cannot_ride_a_validated_answer() {

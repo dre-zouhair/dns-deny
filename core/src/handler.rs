@@ -271,6 +271,76 @@ mod tests {
         assert_eq!(ans.negative_ttl, Some(30));
     }
 
+    #[tokio::test]
+    async fn inspect_answer_allows_upstream_cname_chains_longer_than_local_hop_limit() {
+        use hickory_proto::rr::RData;
+        use hickory_proto::rr::rdata::{A, CNAME};
+
+        let mut config: crate::config::Config =
+            toml::from_str(include_str!("../../config/pi-zero.toml")).unwrap();
+        config.auto_block_upstream_sinkholes = false;
+        config.smart_ip_blocking = false;
+        let config_handle = Arc::new(crate::config::ConfigHandle::new_ephemeral(config));
+        let engine = Arc::new(FilterEngine::new(filter::snapshot::FilterSnapshot::new(
+            filter::exact::ExactFilter::new(),
+            filter::trie::SubdomainTrie::new(),
+            filter::regex_set::RegexFilter::new(&[], &[]).unwrap(),
+        )));
+        let dir = tempfile::tempdir().unwrap();
+        let updater = Arc::new(BlocklistUpdater::new_with_dir(
+            engine.clone(),
+            vec![],
+            dir.path().to_path_buf(),
+        ));
+        let resolver = TokioResolver::builder_with_config(
+            hickory_resolver::config::ResolverConfig::default(),
+            hickory_resolver::net::runtime::TokioRuntimeProvider::default(),
+        )
+        .build()
+        .unwrap();
+        let handler = DnsHandler::new(
+            resolver,
+            None,
+            None,
+            Arc::new(L1Cache::new(10)),
+            L2Cache::new(1024 * 1024),
+            engine,
+            updater,
+            config_handle.clone(),
+            None,
+            Arc::new(crate::network::NetworkTracker::new()),
+            Arc::new(arc_swap::ArcSwapOption::empty()),
+        );
+
+        let chain_len = MAX_LOCAL_CNAME_HOPS + 4;
+        let mut answers = Vec::new();
+        for i in 0..chain_len {
+            answers.push(Record::from_rdata(
+                Name::from_ascii(format!("c{i}.example.")).unwrap(),
+                60,
+                RData::CNAME(CNAME(
+                    Name::from_ascii(format!("c{}.example.", i + 1)).unwrap(),
+                )),
+            ));
+        }
+        answers.push(Record::from_rdata(
+            Name::from_ascii(format!("c{chain_len}.example.")).unwrap(),
+            60,
+            RData::A(A::new(192, 0, 2, 1)),
+        ));
+        let runtime = config_handle.load_runtime();
+        let result = handler
+            .inspect_answer(
+                runtime.config(),
+                &answers,
+                false,
+                crate::config::now_epoch(),
+                runtime.local_dns(),
+            )
+            .await;
+        assert!(result.is_ok());
+    }
+
     #[test]
     fn test_auto_blockable_rejects_private_and_single_label_names() {
         use std::str::FromStr;
@@ -911,9 +981,6 @@ impl DnsHandler {
             if let hickory_proto::rr::RData::CNAME(target) = &record.data
                 && seen.insert(&target.0)
             {
-                if seen.len() > MAX_LOCAL_CNAME_HOPS {
-                    return Err(ResponseCode::ServFail);
-                }
                 self.checked_discovery(&target.0, config, local_dns).await?;
             }
         }
