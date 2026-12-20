@@ -201,9 +201,7 @@ pub(super) async fn apply(
                 match intent {
                     "add" => {
                         let url = fields.get("url").trim();
-                        if !url.starts_with("https://") && !url.starts_with("http://") {
-                            return Err("Enter an HTTP or HTTPS source URL".into());
-                        }
+                        validate_remote_blocklist_url(url)?;
                         if config.blocklist_urls.iter().any(|existing| existing == url) {
                             return Err("Source URL already added".into());
                         }
@@ -661,6 +659,98 @@ pub(super) async fn apply(
     Ok(result)
 }
 
+fn is_disallowed_blocklist_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                // CGNAT 100.64.0.0/10
+                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_blocklist_ip(IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique local fc00::/7
+                || (seg0 & 0xfe00) == 0xfc00
+                // Link-local unicast fe80::/10
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_numeric_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if let Some(hex) = label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    } else {
+        label.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
+fn validate_remote_blocklist_url(raw: &str) -> WebResult<()> {
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
+    {
+        return Err("Enter an HTTP or HTTPS source URL".into());
+    }
+    let uri: Uri = raw
+        .parse()
+        .map_err(|_| "Enter a valid HTTP or HTTPS source URL")?;
+    if !uri
+        .scheme_str()
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+    {
+        return Err("Enter an HTTP or HTTPS source URL".into());
+    }
+    let authority = uri
+        .authority()
+        .ok_or("Enter a valid HTTP or HTTPS source URL with a host")?;
+    if authority.as_str().contains('@') {
+        return Err("Source URLs must not include embedded credentials".into());
+    }
+    let raw_host = authority.host();
+    if raw_host.is_empty() || raw_host.contains('%') {
+        return Err("Enter a valid HTTP or HTTPS source URL with a host".into());
+    }
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(raw_host)
+        .trim_end_matches('.');
+    if host.is_empty() {
+        return Err("Enter a valid HTTP or HTTPS source URL with a host".into());
+    }
+    let lower_host = host.to_ascii_lowercase();
+    if lower_host == "localhost" || lower_host.ends_with(".localhost") {
+        return Err("Localhost and internal source URLs are not allowed".into());
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_disallowed_blocklist_ip(ip) {
+            return Err("Private, loopback, and link-local source URLs are not allowed".into());
+        }
+        return Ok(());
+    }
+    if host.split('.').all(is_numeric_label) {
+        return Err("Non-canonical IP literals are not allowed in source URLs".into());
+    }
+    Ok(())
+}
+
 /// Derives a stable ASCII id from an app name. Distinct names can share a
 /// slug ("Foo Bar" / "Foo-Bar", or any two non-Latin names of equal length),
 /// so a numeric suffix keeps ids unique instead of rejecting the new app.
@@ -716,7 +806,7 @@ async fn pause(state: &ApiState, fields: &Fields) -> WebResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::custom_service_id;
+    use super::{custom_service_id, validate_remote_blocklist_url};
 
     #[test]
     fn colliding_custom_app_slugs_receive_unique_ids() {
@@ -729,5 +819,48 @@ mod tests {
             custom_service_id("Foo-Bar", |id| taken.contains(&id)),
             "custom_foo_bar_3"
         );
+    }
+
+    #[test]
+    fn remote_blocklist_url_validation_blocks_ssrf_targets() {
+        assert!(validate_remote_blocklist_url("https://example.com/hosts.txt").is_ok());
+        assert!(validate_remote_blocklist_url("http://raw.githubusercontent.com/list.txt").is_ok());
+        assert!(validate_remote_blocklist_url("https://1.1.1.1/list.txt").is_ok());
+
+        for bad in [
+            "",
+            "file:///etc/passwd",
+            "ftp://example.com/list.txt",
+            "https://user:pass@example.com/list.txt",
+            "https://user@example.com/list.txt",
+            "http://localhost/list.txt",
+            "http://LOCALHOST./list.txt",
+            "http://sub.localhost/list.txt",
+            "http://127.0.0.1/list.txt",
+            "http://127.0.0.2:8080/list.txt",
+            "http://[::1]/list.txt",
+            "http://[::ffff:127.0.0.1]/list.txt",
+            "http://10.0.0.1/list.txt",
+            "http://172.16.0.1/list.txt",
+            "http://192.168.1.1/list.txt",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/list.txt",
+            "http://0.0.0.0/list.txt",
+            "http://[::]/list.txt",
+            "http://[fc00::1]/list.txt",
+            "http://[fd12:3456::1]/list.txt",
+            "http://[fe80::1]/list.txt",
+            "http://[fe80::1%25eth0]/list.txt",
+            "http://2130706433/list.txt",
+            "http://0x7f000001/list.txt",
+            "http://0177.0.0.1/list.txt",
+            "http://127.1/list.txt",
+            "https://example.com\\@127.0.0.1/list.txt",
+        ] {
+            assert!(
+                validate_remote_blocklist_url(bad).is_err(),
+                "expected URL to be rejected: {bad}"
+            );
+        }
     }
 }
