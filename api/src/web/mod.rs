@@ -110,6 +110,21 @@ fn referer_path(headers: &HeaderMap) -> Option<String> {
         })
 }
 
+fn active_query(fields: &Fields, headers: &HeaderMap) -> Option<String> {
+    if let Some((_, value)) = fields.0.iter().rev().find(|(key, _)| key == "_q") {
+        return (!value.is_empty()).then(|| value.clone());
+    }
+    let referer = referer_path(headers)?.parse::<Uri>().ok()?;
+    let query = referer.query()?;
+    let pairs: Vec<(String, String)> = serde_urlencoded::from_str(query).ok()?;
+    pairs
+        .into_iter()
+        .rev()
+        .find(|(key, _)| key == "q")
+        .map(|(_, value)| value)
+        .filter(|value| !value.is_empty())
+}
+
 fn page_from_path(path: &str) -> Option<&'static str> {
     match path {
         "/" | "/index.html" => Some("overview"),
@@ -339,14 +354,23 @@ async fn action(
         ),
     };
     let has_draft = draft.is_some();
-    let draft = draft.unwrap_or_else(|| Fields(vec![("_form".into(), fields.get("_form").into())]));
+    let active_q = active_query(&fields, &headers);
+    let mut draft =
+        draft.unwrap_or_else(|| Fields(vec![("_form".into(), fields.get("_form").into())]));
+    if let Some(ref q) = active_q
+        && draft.get("q").is_empty()
+    {
+        draft.0.push(("q".into(), q.clone()));
+    }
     let mut response = if requested(&headers) {
         match render::section_revealing(&state, &page, &section, &draft, &notice, &error, &secret)
             .await
         {
             Ok(mut html) => {
-                // Adding a rule may remove it from the opposite list. Refresh
-                // both visible tables while retaining the other form's draft.
+                // Adding a rule may remove it from the opposite list (including
+                // duplicate regex adds, which still cross-remove before returning
+                // an error). Refresh both visible tables while keeping the active
+                // search query and retaining the other form's draft.
                 let opposite = match (page.as_str(), section.as_str()) {
                     ("lists", "allow") => Some("deny"),
                     ("lists", "deny") => Some("allow"),
@@ -354,10 +378,20 @@ async fn action(
                     ("lists", "regex-deny") => Some("regex-allow"),
                     _ => None,
                 };
-                if error.is_empty()
+                let refresh_opposite = error.is_empty()
+                    || (matches!(
+                        (page.as_str(), section.as_str()),
+                        ("lists", "regex-allow" | "regex-deny")
+                    ) && fields.get("intent") == "add"
+                        && error == "Regex pattern already exists");
+                let opposite_fields = match active_q {
+                    Some(ref q) => Fields(vec![("q".into(), q.clone())]),
+                    None => Fields::default(),
+                };
+                if refresh_opposite
                     && let Some(opposite) = opposite
                     && let Ok(other) =
-                        render::section(&state, &page, opposite, &Fields::default(), "", "").await
+                        render::section(&state, &page, opposite, &opposite_fields, "", "").await
                 {
                     html.push_str(&other);
                 }
@@ -395,24 +429,38 @@ async fn action(
             }
         }
     } else if error.is_empty() && !has_draft && secret.is_empty() {
-        Redirect::to(&format!(
+        let mut dest = format!(
             "{}?tab={}#section-{page}-{section}",
             render::page_path(&page),
             render::section_tab(&page, &section)
-        ))
-        .into_response()
+        );
+        if let Some(ref q) = active_q {
+            let encoded: String =
+                percent_encoding::utf8_percent_encode(q, percent_encoding::NON_ALPHANUMERIC)
+                    .collect();
+            dest = format!(
+                "{}?tab={}&q={encoded}#section-{page}-{section}",
+                render::page_path(&page),
+                render::section_tab(&page, &section)
+            );
+        }
+        Redirect::to(&dest).into_response()
     } else {
         let override_html =
             render::section_revealing(&state, &page, &section, &draft, &notice, &error, &secret)
                 .await
                 .ok();
+        let mut page_fields = vec![(
+            "tab".into(),
+            render::section_tab(&page, &section).into(),
+        )];
+        if let Some(ref q) = active_q {
+            page_fields.push(("q".into(), q.clone()));
+        }
         match render::page_context_with_override(
             &state,
             &page,
-            &Fields(vec![(
-                "tab".into(),
-                render::section_tab(&page, &section).into(),
-            )]),
+            &Fields(page_fields),
             override_html.map(|html| (section.as_str(), html)),
         )
         .await
@@ -429,4 +477,40 @@ async fn action(
 
 async fn protection(State(state): State<ApiState>) -> Response {
     render::protection(&state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Fields, active_query};
+    use axum::http::{HeaderMap, HeaderValue, header};
+
+    #[test]
+    fn active_query_prefers_form_field_over_same_origin_referer() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        headers.insert(
+            header::REFERER,
+            HeaderValue::from_static("http://127.0.0.1:8080/lists.html?tab=allowdeny&q=ads.example"),
+        );
+        assert_eq!(
+            active_query(&Fields::default(), &headers).as_deref(),
+            Some("ads.example")
+        );
+        assert_eq!(
+            active_query(&Fields(vec![("_q".into(), "tracker".into())]), &headers).as_deref(),
+            Some("tracker")
+        );
+        assert_eq!(
+            active_query(&Fields(vec![("_q".into(), String::new())]), &headers),
+            None
+        );
+
+        let mut foreign = HeaderMap::new();
+        foreign.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        foreign.insert(
+            header::REFERER,
+            HeaderValue::from_static("http://evil.example/lists.html?q=leak"),
+        );
+        assert_eq!(active_query(&Fields::default(), &foreign), None);
+    }
 }
