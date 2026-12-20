@@ -1102,6 +1102,172 @@ impl DnsHandler {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn resolve_target_cached(
+        &self,
+        request: &Request,
+        key: &CacheKey,
+        name: &hickory_proto::rr::LowerName,
+        cfg: &crate::config::Config,
+        recursive_resolver_enabled: bool,
+        encrypted_upstream_enabled: bool,
+        encrypted_upstream_allow_plaintext_fallback: bool,
+        auto_block_upstream_sinkholes: bool,
+        negative_ttl_fallback: u32,
+    ) -> Result<(ResponseCode, Vec<Record>, Vec<Record>), String> {
+        if let Some(cached) = self.l1_cache.get(key) {
+            if let Some(sections) = cached.sections_at(Instant::now()) {
+                return Ok((
+                    cached.response_code,
+                    sections.0.clone(),
+                    sections.1.clone(),
+                ));
+            }
+            self.l1_cache.remove(key);
+        }
+        if let Some(cached) = self.l2_cache.get(key).await {
+            if let Some(sections) = cached.sections_at(Instant::now()) {
+                self.l1_cache.insert(key.clone(), cached.clone());
+                return Ok((
+                    cached.response_code,
+                    sections.0.clone(),
+                    sections.1.clone(),
+                ));
+            }
+            self.l2_cache.remove(key).await;
+        }
+        let resolved = self
+            .coalesce_upstream(
+                request,
+                key,
+                name,
+                key.qtype,
+                recursive_resolver_enabled,
+                encrypted_upstream_enabled,
+                encrypted_upstream_allow_plaintext_fallback,
+                auto_block_upstream_sinkholes,
+                Duration::from_millis(cfg.discovery_timeout_ms),
+                negative_ttl_fallback,
+            )
+            .await?;
+        let cached_response = &resolved.answer;
+        let response_code = cached_response.response_code;
+        if CachedResponse::is_cacheable(response_code)
+            && cached_response.original_ttl > 0
+            && resolved.discovery != DiscoveryVerdict::Sinkhole
+        {
+            resolved
+                .cache_published
+                .get_or_init(|| async {
+                    self.l2_cache
+                        .insert(key.clone(), cached_response.clone())
+                        .await;
+                    self.l1_cache.insert(key.clone(), cached_response.clone());
+                })
+                .await;
+        }
+        if let Some(sections) = cached_response.sections_at(Instant::now()) {
+            Ok((response_code, sections.0.clone(), sections.1.clone()))
+        } else if cached_response.original_ttl == 0 {
+            Ok((
+                response_code,
+                cached_response.answers().to_vec(),
+                cached_response.authorities().to_vec(),
+            ))
+        } else {
+            Err("expired upstream answer".to_string())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn coalesce_upstream(
+        &self,
+        request: &Request,
+        key: &CacheKey,
+        name: &hickory_proto::rr::LowerName,
+        query_type: RecordType,
+        recursive_resolver_enabled: bool,
+        encrypted_upstream_enabled: bool,
+        encrypted_upstream_allow_plaintext_fallback: bool,
+        discovery_enabled: bool,
+        discovery_timeout: Duration,
+        negative_ttl_fallback: u32,
+    ) -> UpstreamResult {
+        enum InFlightRole {
+            Leader(Arc<InFlightSender>),
+            Follower(tokio::sync::watch::Receiver<Option<UpstreamResult>>),
+        }
+
+        let role = match self.in_flight.entry(key.clone()) {
+            DashEntry::Occupied(e) => InFlightRole::Follower(e.get().subscribe()),
+            DashEntry::Vacant(e) => {
+                let (tx, _rx) = tokio::sync::watch::channel(None);
+                let tx = Arc::new(tx);
+                e.insert(tx.clone());
+                InFlightRole::Leader(tx)
+            }
+        };
+
+        // Keep the leader registered through inspection and cache publication.
+        let mut _leader_cleanup = None;
+        match role {
+            InFlightRole::Leader(upstream_tx) => {
+                _leader_cleanup = Some(InFlightLeader {
+                    map: self.in_flight.clone(),
+                    key: key.clone(),
+                    sender: upstream_tx.clone(),
+                });
+                let cached = match self.l1_cache.get(key) {
+                    Some(value) if value.sections_at(Instant::now()).is_some() => Some(value),
+                    Some(_) => {
+                        self.l1_cache.remove(key);
+                        self.l2_cache.get(key).await
+                    }
+                    None => self.l2_cache.get(key).await,
+                };
+                let cached = match cached {
+                    Some(value) if value.sections_at(Instant::now()).is_some() => Some(value),
+                    Some(_) => {
+                        self.l2_cache.remove(key).await;
+                        None
+                    }
+                    None => None,
+                };
+                let result = if let Some(answer) = cached {
+                    Ok(Arc::new(ResolvedUpstream {
+                        answer,
+                        resolver_label: "Cache".into(),
+                        discovery: DiscoveryVerdict::Unavailable,
+                        cache_published: tokio::sync::OnceCell::new_with(Some(())),
+                    }))
+                } else {
+                    self.resolve_with_discovery(
+                        request,
+                        name,
+                        query_type,
+                        recursive_resolver_enabled,
+                        encrypted_upstream_enabled,
+                        encrypted_upstream_allow_plaintext_fallback,
+                        discovery_enabled,
+                        discovery_timeout,
+                        negative_ttl_fallback,
+                    )
+                    .await
+                };
+                upstream_tx.send_replace(Some(result.clone()));
+                result
+            }
+            InFlightRole::Follower(mut rx) => loop {
+                if let Some(result) = rx.borrow_and_update().clone() {
+                    break result;
+                }
+                if rx.changed().await.is_err() {
+                    break Err("in-flight upstream request did not complete".to_string());
+                }
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn resolve_with_discovery(
         &self,
         request: &Request,
@@ -1527,15 +1693,64 @@ impl RequestHandler for DnsHandler {
         }
 
         if enforce_safesearch
+            && matches!(
+                query_type,
+                RecordType::A
+                    | RecordType::AAAA
+                    | RecordType::HTTPS
+                    | RecordType::SVCB
+                    | RecordType::CNAME
+                    | RecordType::ANY
+            )
             && local_dns.lookup(name).is_none()
             && !bypass_detection
             && let Some(safe_target) = crate::safesearch::get_safesearch_target(&key.name)
         {
             info!("SafeSearch redirect: {} -> {}", key.name, safe_target);
-            let rdata =
-                hickory_proto::rr::RData::CNAME(hickory_proto::rr::rdata::CNAME(safe_target));
-            let record = hickory_proto::rr::Record::from_rdata(key.name.clone(), 60, rdata);
-            let records = [record];
+            let mut records = vec![Record::from_rdata(
+                key.name.clone(),
+                60,
+                hickory_proto::rr::RData::CNAME(hickory_proto::rr::rdata::CNAME(
+                    safe_target.clone(),
+                )),
+            )];
+            let mut safesearch_rcode = ResponseCode::NoError;
+            let mut safesearch_authorities = Vec::new();
+            if query_type != RecordType::CNAME {
+                let target_lower = hickory_proto::rr::LowerName::from(safe_target.clone());
+                let target_key = CacheKey {
+                    name: safe_target.clone(),
+                    qtype: query_type,
+                    qclass: key.qclass,
+                    dnssec_ok,
+                };
+                match self
+                    .resolve_target_cached(
+                        request,
+                        &target_key,
+                        &target_lower,
+                        cfg,
+                        recursive_resolver_enabled,
+                        encrypted_upstream_enabled,
+                        encrypted_upstream_allow_plaintext_fallback,
+                        auto_block_upstream_sinkholes,
+                        negative_ttl_fallback,
+                    )
+                    .await
+                {
+                    Ok((code, target_answers, target_authorities)) => {
+                        safesearch_rcode = code;
+                        safesearch_authorities = target_authorities;
+                        records.extend(target_answers);
+                    }
+                    Err(e) => {
+                        debug!(
+                            "Failed to chase SafeSearch target {} {:?}: {}",
+                            safe_target, query_type, e
+                        );
+                    }
+                }
+            }
             if let Err(code) = self
                 .inspect_answer(cfg, &records, false, now_epoch, local_dns)
                 .await
@@ -1551,18 +1766,25 @@ impl RequestHandler for DnsHandler {
                     )
                     .await;
             }
-            let metadata = Self::response_metadata(request, ResponseCode::NoError, false);
+            let metadata = Self::response_metadata(request, safesearch_rcode, false);
             self.log_query(
                 client_ip,
                 || key.name.to_string(),
                 key.qtype,
-                ResponseCode::NoError,
+                safesearch_rcode,
                 now.elapsed().as_nanos() as u64,
                 FilterVerdict::Pass,
                 "SafeSearch Rewrite".into(),
             );
             return self
-                .send_dns_response(request, response_handle, metadata, &records, &[], &[])
+                .send_dns_response(
+                    request,
+                    response_handle,
+                    metadata,
+                    &records,
+                    &safesearch_authorities,
+                    &[],
+                )
                 .await;
         }
 
@@ -1671,21 +1893,31 @@ impl RequestHandler for DnsHandler {
                         )
                         .await;
                 }
+                let target_lower = hickory_proto::rr::LowerName::from(target.clone());
+                let target_key = CacheKey {
+                    name: target.clone(),
+                    qtype: query_type,
+                    qclass: key.qclass,
+                    dnssec_ok,
+                };
                 match self
-                    .resolve_upstream(
+                    .resolve_target_cached(
                         request,
-                        &hickory_proto::rr::LowerName::from(target.clone()),
-                        query_type,
+                        &target_key,
+                        &target_lower,
+                        cfg,
                         recursive_resolver_enabled,
                         encrypted_upstream_enabled,
                         encrypted_upstream_allow_plaintext_fallback,
+                        auto_block_upstream_sinkholes,
+                        negative_ttl_fallback,
                     )
                     .await
                 {
-                    Ok((upstream, _)) => {
-                        local_response_code = upstream.response_code;
-                        local_authorities = upstream.authorities;
-                        local_answers.extend(upstream.answers);
+                    Ok((code, target_answers, target_authorities)) => {
+                        local_response_code = code;
+                        local_authorities = target_authorities;
+                        local_answers.extend(target_answers);
                     }
                     Err(e) => {
                         debug!(
@@ -1842,86 +2074,20 @@ impl RequestHandler for DnsHandler {
 
         // Coalesce identical cache misses: one leader resolves upstream while
         // followers await its result. This supplements the L1/L2 caches.
-        enum InFlightRole {
-            Leader(Arc<InFlightSender>),
-            Follower(tokio::sync::watch::Receiver<Option<UpstreamResult>>),
-        }
-
-        let role = match self.in_flight.entry(key.clone()) {
-            DashEntry::Occupied(e) => InFlightRole::Follower(e.get().subscribe()),
-            DashEntry::Vacant(e) => {
-                let (tx, _rx) = tokio::sync::watch::channel(None);
-                let tx = Arc::new(tx);
-                e.insert(tx.clone());
-                InFlightRole::Leader(tx)
-            }
-        };
-
-        // Keep the leader registered through inspection and cache publication.
-        let mut _leader_cleanup = None;
-        let upstream_result: UpstreamResult = match role {
-            InFlightRole::Leader(upstream_tx) => {
-                _leader_cleanup = Some(InFlightLeader {
-                    map: self.in_flight.clone(),
-                    key: key.clone(),
-                    sender: upstream_tx.clone(),
-                });
-                // A prior leader may have populated the cache after our first lookup.
-                let cached = match self.l1_cache.get(&key) {
-                    Some(value) if value.sections_at(Instant::now()).is_some() => Some(value),
-                    Some(_) => {
-                        self.l1_cache.remove(&key);
-                        self.l2_cache.get(&key).await
-                    }
-                    None => self.l2_cache.get(&key).await,
-                };
-                let cached = match cached {
-                    Some(value) if value.sections_at(Instant::now()).is_some() => Some(value),
-                    Some(_) => {
-                        self.l2_cache.remove(&key).await;
-                        None
-                    }
-                    None => None,
-                };
-                let result = if let Some(answer) = cached {
-                    Ok(Arc::new(ResolvedUpstream {
-                        answer,
-                        resolver_label: "Cache".into(),
-                        discovery: DiscoveryVerdict::Unavailable,
-                        cache_published: tokio::sync::OnceCell::new_with(Some(())),
-                    }))
-                } else {
-                    self.resolve_with_discovery(
-                        request,
-                        name,
-                        query_type,
-                        recursive_resolver_enabled,
-                        encrypted_upstream_enabled,
-                        encrypted_upstream_allow_plaintext_fallback,
-                        auto_block_upstream_sinkholes,
-                        Duration::from_millis(cfg.discovery_timeout_ms),
-                        negative_ttl_fallback,
-                    )
-                    .await
-                };
-                // `send_replace` stores the value even if no follower has
-                // subscribed yet. A follower that subscribed while holding
-                // the DashMap entry guard can therefore never miss it.
-                upstream_tx.send_replace(Some(result.clone()));
-                result
-            }
-            InFlightRole::Follower(mut rx) => loop {
-                if let Some(result) = rx.borrow_and_update().clone() {
-                    break result;
-                }
-                if rx.changed().await.is_err() {
-                    // The leader's sender was dropped without ever sending a
-                    // result (e.g. its task was cancelled mid-fetch). Fail
-                    // this follower rather than waiting forever.
-                    break Err("in-flight upstream request did not complete".to_string());
-                }
-            },
-        };
+        let upstream_result: UpstreamResult = self
+            .coalesce_upstream(
+                request,
+                &key,
+                name,
+                query_type,
+                recursive_resolver_enabled,
+                encrypted_upstream_enabled,
+                encrypted_upstream_allow_plaintext_fallback,
+                auto_block_upstream_sinkholes,
+                Duration::from_millis(cfg.discovery_timeout_ms),
+                negative_ttl_fallback,
+            )
+            .await;
 
         match upstream_result {
             Ok(resolved) => {

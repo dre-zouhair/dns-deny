@@ -868,6 +868,15 @@ async fn test_device_pause_expiry_restores_blocks_and_rechecks_warmed_aliases() 
         },
     )
     .await;
+    mock.set_fixture(
+        "forcesafesearch.google.com.",
+        RecordType::A,
+        Fixture::PositiveA {
+            address: A::new(216, 239, 38, 120),
+            ttl: 300,
+        },
+    )
+    .await;
     let h = Harness::start(&mock, |config| {
         config.device_blocking_enabled = true;
         config.enforce_safesearch = true;
@@ -930,4 +939,79 @@ async fn test_device_pause_expiry_restores_blocks_and_rechecks_warmed_aliases() 
     );
     let google = h.query("www.google.com.").await;
     assert_eq!(google.answers[0].record_type(), RecordType::CNAME);
+    assert_eq!(google.answers[1].record_type(), RecordType::A);
+}
+
+#[tokio::test]
+async fn test_safesearch_restricts_qtypes_and_chases_target_via_cache() {
+    let mock = DnsMock::start().await.unwrap();
+    mock.set_fixture(
+        "forcesafesearch.google.com.",
+        RecordType::A,
+        Fixture::PositiveA {
+            address: A::new(216, 239, 38, 120),
+            ttl: 300,
+        },
+    )
+    .await;
+    mock.set_fixture(
+        "google.com.",
+        RecordType::TXT,
+        Fixture::PositiveTxt {
+            text: vec!["v=spf1 ~all".to_string()],
+            ttl: 300,
+        },
+    )
+    .await;
+    let h = Harness::start(&mock, |c| c.enforce_safesearch = true).await;
+
+    // A query gets CNAME + chased A record, and target is cached on repeat queries.
+    let first = h.query("www.google.com.").await;
+    assert_eq!(first.response_code, ResponseCode::NoError);
+    assert_eq!(first.answers.len(), 2);
+    assert_eq!(first.answers[0].record_type(), RecordType::CNAME);
+    assert_eq!(first.answers[1].record_type(), RecordType::A);
+
+    let second = h.query("www.google.com.").await;
+    assert_eq!(second.answers.len(), 2);
+    assert_eq!(
+        mock.request_count("forcesafesearch.google.com.", RecordType::A)
+            .await,
+        1
+    );
+
+    // TXT query must NOT be rewritten to a SafeSearch CNAME.
+    let txt = h.query_type("google.com.", RecordType::TXT).await;
+    assert_eq!(txt.response_code, ResponseCode::NoError);
+    assert_eq!(txt.answers.len(), 1);
+    assert_eq!(txt.answers[0].record_type(), RecordType::TXT);
+}
+
+#[tokio::test]
+async fn test_local_cname_external_target_uses_cache() {
+    let mock = DnsMock::start().await.unwrap();
+    mock.set_fixture(
+        "ext.example.",
+        RecordType::A,
+        Fixture::PositiveA {
+            address: A::new(192, 0, 2, 77),
+            ttl: 300,
+        },
+    )
+    .await;
+    let h = Harness::start(&mock, |c| {
+        c.local_dns_records.push(LocalDnsRecord {
+            name: "local-alias.example".into(),
+            record_type: "CNAME".into(),
+            value: "ext.example".into(),
+        });
+    })
+    .await;
+
+    for _ in 0..2 {
+        let resp = h.query("local-alias.example.").await;
+        assert_eq!(resp.response_code, ResponseCode::NoError);
+        assert_eq!(resp.answers.len(), 2);
+    }
+    assert_eq!(mock.request_count("ext.example.", RecordType::A).await, 1);
 }
