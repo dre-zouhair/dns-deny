@@ -724,47 +724,114 @@ pub(super) async fn section_revealing(
 /// Ranking widths are percentages; HTML labels retain their readable font size.
 const BAR_MAX_PERCENT: f64 = 100.0;
 
+#[derive(Serialize)]
+struct OverviewSnapshot {
+    stats: OverviewStats,
+    domains: Vec<DomainCount>,
+    clients: Vec<ClientCount>,
+    types: Vec<QueryTypeCount>,
+    upstreams: Vec<UpstreamCount>,
+    buckets: Vec<QueryBucket>,
+}
+
+#[derive(Serialize)]
+struct OverviewStats {
+    total_queries: u64,
+    blocked_queries: u64,
+    block_rate: f64,
+}
+
 async fn overview(state: &ApiState, fields: &Fields, context: &mut Value) -> WebResult<()> {
-    let window = if ["24h", "7d", "all"].contains(&fields.get("window")) {
+    let window_str = if ["24h", "7d", "all"].contains(&fields.get("window")) {
         fields.get("window")
     } else {
         "24h"
     };
-    let query = || {
-        Query(WindowQuery {
-            window: Some(window.into()),
-        })
+    let window = Window::parse(window_str).unwrap_or(Window::Last24h);
+    let label_format = if window == Window::All {
+        "%Y-%m-%d"
+    } else {
+        "%Y-%m-%d %H:00"
     };
-    context["window"] = json!(window);
-    context["stats"] = get_stats(State(state.clone()), query())
+    let cacheable = window != Window::Last24h;
+    let snapshot = if cacheable && let Some(cached) = state.stats_cache.get("overview", window) {
+        cached
+    } else {
+        let db_path = state.db_path.clone();
+        let data = db_blocking(move || {
+            let conn = match open_log_db(&db_path) {
+                Some(conn) => conn,
+                None => Connection::open_in_memory()?,
+            };
+            let now = now_epoch_ms();
+            let totals = log_stats::totals(&conn, window, now)?;
+            let block_rate = if totals.total > 0 {
+                (totals.blocked as f64 / totals.total as f64) * 100.0
+            } else {
+                0.0
+            };
+            let domains = domain_counts(log_stats::top(
+                &conn,
+                window,
+                log_stats::DIM_BLOCKED_DOMAIN,
+                20,
+                now,
+            )?);
+            let clients = client_counts(log_stats::top(
+                &conn,
+                window,
+                log_stats::DIM_CLIENT,
+                20,
+                now,
+            )?);
+            let types = log_stats::top(&conn, window, log_stats::DIM_QTYPE, usize::MAX, now)?
+                .into_iter()
+                .map(|(qtype, count)| QueryTypeCount { qtype, count })
+                .collect();
+            let upstreams =
+                log_stats::top(&conn, window, log_stats::DIM_RESOLVER, usize::MAX, now)?
+                    .into_iter()
+                    .map(|(upstream, count)| UpstreamCount { upstream, count })
+                    .collect();
+            let buckets = log_stats::buckets(&conn, window, now)?
+                .into_iter()
+                .map(|bucket| QueryBucket {
+                    hour: chrono::DateTime::<chrono::Utc>::from_timestamp_millis(bucket.start_ms)
+                        .map(|dt| dt.format(label_format).to_string())
+                        .unwrap_or_default(),
+                    start_ms: bucket.start_ms,
+                    total: bucket.total,
+                    blocked: bucket.blocked,
+                })
+                .collect();
+            Ok(OverviewSnapshot {
+                stats: OverviewStats {
+                    total_queries: totals.total,
+                    blocked_queries: totals.blocked,
+                    block_rate,
+                },
+                domains,
+                clients,
+                types,
+                upstreams,
+                buckets,
+            })
+        })
         .await
-        .map_err(api_error)?
-        .0;
-    context["domains"] = get_top_blocked(State(state.clone()), query())
-        .await
-        .map_err(api_error)?
-        .0["domains"]
-        .clone();
-    context["clients"] = get_top_clients(State(state.clone()), query())
-        .await
-        .map_err(api_error)?
-        .0["clients"]
-        .clone();
-    context["types"] = get_query_types(State(state.clone()), query())
-        .await
-        .map_err(api_error)?
-        .0["types"]
-        .clone();
-    context["upstreams"] = get_upstreams_analytics(State(state.clone()), query())
-        .await
-        .map_err(api_error)?
-        .0["upstreams"]
-        .clone();
-    context["buckets"] = get_queries_over_time(State(state.clone()), query())
-        .await
-        .map_err(api_error)?
-        .0["buckets"]
-        .clone();
+        .map_err(api_error)?;
+        let value = serialize(data)?;
+        if cacheable {
+            state.stats_cache.put("overview", window, value.clone());
+        }
+        value
+    };
+    context["window"] = json!(window_str);
+    context["stats"] = snapshot["stats"].clone();
+    context["domains"] = snapshot["domains"].clone();
+    context["clients"] = snapshot["clients"].clone();
+    context["types"] = snapshot["types"].clone();
+    context["upstreams"] = snapshot["upstreams"].clone();
+    context["buckets"] = snapshot["buckets"].clone();
     context["rate"] = json!(format!(
         "{:.1}",
         context["stats"]["block_rate"].as_f64().unwrap_or(0.0)
