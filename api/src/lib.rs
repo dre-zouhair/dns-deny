@@ -1608,7 +1608,16 @@ async fn update_doh_config(
         None
     };
 
-    state
+    let enabling = payload.encrypted_upstream_enabled;
+    let previous = if enabling {
+        // Publish the live client before flipping encrypted_upstream_enabled = true
+        // so concurrent DNS queries never observe enabled=true with a None client.
+        Some(state.doh_client.swap(replacement))
+    } else {
+        None
+    };
+
+    if let Err(e) = state
         .config
         .update("api:doh", |config| {
             config.encrypted_upstream_enabled = payload.encrypted_upstream_enabled;
@@ -1619,7 +1628,11 @@ async fn update_doh_config(
             Ok::<(), String>(())
         })
         .await
-        .map_err(|e| match e {
+    {
+        if let Some(prev) = previous {
+            state.doh_client.store(prev);
+        }
+        return Err(match e {
             ConfigUpdateError::Mutation(msg) | ConfigUpdateError::Validation(msg) => {
                 (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: msg }))
             }
@@ -1632,9 +1645,12 @@ async fn update_doh_config(
                     }),
                 )
             }
-        })?;
+        });
+    }
 
-    state.doh_client.store(replacement);
+    if !enabling {
+        state.doh_client.store(None);
+    }
 
     Ok(Json(SuccessResponse {
         status: "success".to_string(),

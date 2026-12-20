@@ -40,14 +40,18 @@ pub async fn run_server(
 ) -> std::io::Result<()> {
     info!("Starting server on {} with {} workers", addr, num_workers);
 
-    let mut tasks = Vec::new();
-
-    for worker_id in 0..num_workers {
-        let handler_clone = handler.clone();
-
+    // Bind every worker socket before spawning any task so a bind error on a
+    // later worker never leaves earlier workers running detached.
+    let mut sockets = Vec::with_capacity(num_workers);
+    for _ in 0..num_workers {
         let udp_socket = create_udp_socket(addr)?;
         let tcp_listener = create_tcp_listener(addr)?;
+        sockets.push((udp_socket, tcp_listener));
+    }
 
+    let mut tasks = Vec::with_capacity(num_workers);
+    for (worker_id, (udp_socket, tcp_listener)) in sockets.into_iter().enumerate() {
+        let handler_clone = handler.clone();
         let task = tokio::spawn(async move {
             info!("Worker {} starting", worker_id);
             let mut server = Server::new(handler_clone);
@@ -61,7 +65,6 @@ pub async fn run_server(
                 .map_err(|error| format!("server error: {error:?}"))
                 .and_then(|()| Err("server stopped normally".to_string()))
         });
-
         tasks.push(task);
     }
 

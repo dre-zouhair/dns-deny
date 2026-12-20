@@ -92,10 +92,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .set(rate_limit_config)
         .map_err(|_| "failed to set global rate limit config")?;
 
-    let dns_port: u16 = env::var("DNS_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(53);
+    let dns_port: u16 = parse_dns_port(env::var("DNS_PORT"))?;
 
     // DNS_PORT overrides are applied after config validation; check the actual ports.
     {
@@ -292,6 +289,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| -> Box<dyn std::error::Error> { e })?;
     }
 
+    let logger_for_shutdown = logger.clone();
     let handler = DnsHandler::new(
         resolver,
         recursive_resolver,
@@ -309,9 +307,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let num_workers = num_cpus::get().max(1);
 
     info!("DNS Deny listening on {}", listen_addr);
-    run_server(listen_addr, handler, num_workers).await?;
+    let server_result = tokio::select! {
+        result = run_server(listen_addr, handler, num_workers) => result,
+        _ = shutdown_signal() => {
+            info!("Shutdown signal received; flushing query logger...");
+            Ok(())
+        }
+    };
+    if let Some(logger) = &logger_for_shutdown {
+        logger.shutdown().await;
+    }
+    server_result?;
 
     Ok(())
+}
+
+fn parse_dns_port(var: Result<String, env::VarError>) -> Result<u16, String> {
+    match var {
+        Ok(raw) => {
+            let port: u16 = raw
+                .parse()
+                .map_err(|e| format!("invalid DNS_PORT '{raw}': {e}"))?;
+            if port == 0 {
+                return Err("invalid DNS_PORT '0': port must be between 1 and 65535".to_string());
+            }
+            Ok(port)
+        }
+        Err(env::VarError::NotPresent) => Ok(53),
+        Err(env::VarError::NotUnicode(_)) => {
+            Err("invalid DNS_PORT: value is not valid Unicode".to_string())
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 mod num_cpus {
@@ -384,6 +433,22 @@ pub fn initialize_runtime_config(
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+
+    #[test]
+    fn test_parse_dns_port_rejects_invalid_values() {
+        assert_eq!(parse_dns_port(Err(env::VarError::NotPresent)).unwrap(), 53);
+        assert_eq!(parse_dns_port(Ok("5353".to_string())).unwrap(), 5353);
+        assert!(parse_dns_port(Ok("0".to_string())).is_err());
+        assert!(parse_dns_port(Ok("65536".to_string())).is_err());
+        assert!(parse_dns_port(Ok("abc".to_string())).is_err());
+        assert!(parse_dns_port(Ok("".to_string())).is_err());
+        assert!(
+            parse_dns_port(Err(env::VarError::NotUnicode(
+                std::ffi::OsString::from("bad")
+            )))
+            .is_err()
+        );
+    }
 
     fn write_test_toml(path: &std::path::Path, safesearch: bool) {
         let content = format!(
