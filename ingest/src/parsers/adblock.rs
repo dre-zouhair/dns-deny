@@ -38,11 +38,22 @@ pub fn parse_limited(
         }
 
         // Adblock rules may omit '^'; '$' still terminates the domain before options.
-        let end = domain_part.find(['^', '$']).unwrap_or(domain_part.len());
-        let domain = &domain_part[..end];
+        // If '^' is present, only empty, an end-anchor '|', or '$' options may follow
+        // (never URL paths, wildcards, or :port suffixes that would broaden the rule).
+        let domain = if let Some((dom, rest)) = domain_part.split_once('^') {
+            let rest = rest.strip_prefix('|').unwrap_or(rest);
+            if !rest.is_empty() && !rest.starts_with('$') {
+                continue;
+            }
+            dom
+        } else if let Some((dom, _)) = domain_part.split_once('$') {
+            dom.strip_suffix('|').unwrap_or(dom)
+        } else {
+            domain_part.strip_suffix('|').unwrap_or(domain_part)
+        };
 
-        // Reject path/element-selector rules — not domain-applicable.
-        if domain.contains('/') || domain.contains('*') || domain.contains('#') {
+        // Reject path/element-selector/port/anchor rules — not pure domain rules.
+        if domain.contains(['/', '*', '#', ':', '|']) {
             continue;
         }
 
@@ -113,5 +124,31 @@ mod tests {
     fn test_path_and_element_rules_are_rejected() {
         let rules = parse("||example.com/path\n||example.com/*\nexample.com##.ad-banner\n");
         assert!(rules.is_empty(), "{rules:?}");
+    }
+
+    #[test]
+    fn test_trailing_after_caret_and_ports_are_rejected() {
+        let rules = parse(
+            "||example.com^/ads.js\n\
+             ||example.com^*\n\
+             ||example.com^:8080\n\
+             ||example.com:8080^\n\
+             ||example.com:8080\n\
+             ||example.com^|extra\n\
+             ||ok-end.example.com^|\n\
+             ||ok-end-opt.example.com^|$important\n\
+             ||ok-opt.example.com^$important\n\
+             ||ok-caretless-end.example.com|\n",
+        );
+        let patterns: Vec<&str> = rules.iter().map(|r| r.pattern.as_str()).collect();
+        assert_eq!(
+            patterns,
+            vec![
+                "ok-end.example.com",
+                "ok-end-opt.example.com",
+                "ok-opt.example.com",
+                "ok-caretless-end.example.com",
+            ]
+        );
     }
 }
