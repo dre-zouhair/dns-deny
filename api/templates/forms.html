@@ -2,13 +2,12 @@
 <form id="{{ id }}" method="post" action="/ui/action/{{ page }}/{{ section }}"
   {% if preserve %}data-ignore-morph{% endif %}
   data-indicator="busy_{{ id|replace('-', '_') }}"
-  data-attr:inert="$busy_{{ id|replace('-', '_') }}"
   data-attr:aria-busy="String($busy_{{ id|replace('-', '_') }})"
   data-on:submit="{% if confirm %}if (!confirm(el.dataset.confirm)) return; {% endif %}{% if preserve %}el.removeAttribute('data-ignore-morph'); {% endif %}@post(el.action, {contentType: 'form', retry: 'never'}){% if preserve %}.finally(() =&gt; el.setAttribute('data-ignore-morph', '')){% endif %}"
   {% if confirm %}data-confirm="{{ confirm }}"{% endif %}>
   <input type="hidden" name="_form" value="{{ id }}">
   <input type="hidden" name="_version" value="{{ form_version if form_id == id else 'initial' }}">
-  <div class="ui-form-fields" id="{{ id }}-fields-{{ form_version if form_id == id else 'initial' }}">{{ caller() }}</div>
+  <div class="ui-form-fields" id="{{ id }}-fields-{{ form_version if form_id == id else 'initial' }}" data-attr:inert="$busy_{{ id|replace('-', '_') }}">{{ caller() }}</div>
   <span class="request-pending" role="status" data-show="$busy_{{ id|replace('-', '_') }}" style="display:none">Working…</span>
 </form>
 {% endmacro %}
