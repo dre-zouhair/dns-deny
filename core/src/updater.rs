@@ -970,6 +970,7 @@ impl BlocklistUpdater {
     /// validators. Each file is written to a temp path and renamed into
     /// place, and the meta file -- which `load_cached_sources` requires --
     /// goes last, so a crash mid-write never leaves a torn cache entry.
+    #[cfg(test)]
     async fn write_cached_source(
         &self,
         url: &str,
