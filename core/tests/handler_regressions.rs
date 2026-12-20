@@ -536,7 +536,10 @@ async fn edns_badvers_and_no_option_echo() {
     let resp = send_raw(bad_ver).await;
     // EDNS version 1 must return BADVERS (extended RCODE 16, decoded as BADSIG/BADVERS
     // by hickory-proto since both share wire code 16) with EDNS version 0 and empty sections.
-    assert_eq!(u16::from(resp.metadata.response_code), u16::from(ResponseCode::BADVERS));
+    assert_eq!(
+        u16::from(resp.metadata.response_code),
+        u16::from(ResponseCode::BADVERS)
+    );
     assert_eq!(resp.edns.as_ref().map(Edns::version), Some(0));
     assert!(resp.answers.is_empty());
     assert!(resp.authorities.is_empty());

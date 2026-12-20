@@ -2198,7 +2198,11 @@ pub(crate) mod tests {
         assert!(err.contains("protection_pause_default_duration_secs"));
 
         c.protection_pause_default_duration_secs = MAX_PAUSE_DURATION_SECS + 1;
-        assert!(c.validate().unwrap_err().contains("protection_pause_default_duration_secs"));
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .contains("protection_pause_default_duration_secs")
+        );
     }
 
     #[test]
@@ -2219,7 +2223,11 @@ pub(crate) mod tests {
             tls_sni: None,
             doh_path: None,
         });
-        assert!(c.validate().unwrap_err().contains("auto_block_upstreams[0]"));
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .contains("auto_block_upstreams[0]")
+        );
 
         c.auto_block_upstreams[0].protocol = "dot".into();
         c.auto_block_upstreams[0].tls_sni = None;
@@ -2242,25 +2250,38 @@ pub(crate) mod tests {
         let path = dir.path().join("config.toml");
 
         let mut cfg = base_config();
-        cfg.device_policies.insert("192.0.2.1".into(), "whitelist".into());
-        cfg.device_policies.insert("aa:bb:cc:dd:ee:01".into(), "whitelist".into());
-        cfg.device_policy_ip_overrides.insert("192.0.2.1".into(), false);
+        cfg.device_policies
+            .insert("192.0.2.1".into(), "whitelist".into());
+        cfg.device_policies
+            .insert("aa:bb:cc:dd:ee:01".into(), "whitelist".into());
+        cfg.device_policy_ip_overrides
+            .insert("192.0.2.1".into(), false);
         std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
         let loaded = Config::load(&path).unwrap();
-        assert_eq!(loaded.device_policy_ip_overrides.get("192.0.2.1"), Some(&false));
+        assert_eq!(
+            loaded.device_policy_ip_overrides.get("192.0.2.1"),
+            Some(&false)
+        );
 
         // Even with no explicit override entry, legacy IP+MAC pair must be quarantined.
         cfg.device_policy_ip_overrides.clear();
         std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
         let loaded = Config::load(&path).unwrap();
-        assert_eq!(loaded.device_policy_ip_overrides.get("192.0.2.1"), Some(&false));
+        assert_eq!(
+            loaded.device_policy_ip_overrides.get("192.0.2.1"),
+            Some(&false)
+        );
 
         // Explicit false on a solo IP whitelist must not be overwritten to true.
         cfg.device_policies.remove("aa:bb:cc:dd:ee:01");
-        cfg.device_policy_ip_overrides.insert("192.0.2.1".into(), false);
+        cfg.device_policy_ip_overrides
+            .insert("192.0.2.1".into(), false);
         std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
         let loaded = Config::load(&path).unwrap();
-        assert_eq!(loaded.device_policy_ip_overrides.get("192.0.2.1"), Some(&false));
+        assert_eq!(
+            loaded.device_policy_ip_overrides.get("192.0.2.1"),
+            Some(&false)
+        );
     }
 
     #[test]

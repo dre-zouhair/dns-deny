@@ -557,7 +557,12 @@ fn flush_batch(
     for (idx, entry) in batch.iter().enumerate() {
         let ms = entry_epoch_ms(entry);
         let day = ms.div_euclid(stats::DAY_MS);
-        formatted.push((ms, day, entry.client_ip.to_string(), entry.qtype.to_string()));
+        formatted.push((
+            ms,
+            day,
+            entry.client_ip.to_string(),
+            entry.qtype.to_string(),
+        ));
         groups.entry(day).or_default().push(idx);
     }
 
@@ -1103,7 +1108,10 @@ mod tests {
 
         let conn = Connection::open(&db_path).unwrap();
         let totals = stats::totals(&conn, stats::Window::All, now_epoch_ms()).unwrap();
-        assert_eq!(totals.total, 75, "all queued entries must be flushed on shutdown");
+        assert_eq!(
+            totals.total, 75,
+            "all queued entries must be flushed on shutdown"
+        );
     }
 
     #[test]

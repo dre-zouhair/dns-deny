@@ -210,8 +210,8 @@ fn compute_original_ttl(
     let has_ns = authorities
         .iter()
         .any(|record| record.record_type() == RecordType::NS);
-    let is_negative = response_code == ResponseCode::NXDomain
-        || (answers.is_empty() && (has_soa || !has_ns));
+    let is_negative =
+        response_code == ResponseCode::NXDomain || (answers.is_empty() && (has_soa || !has_ns));
 
     if is_negative {
         let auth_ttl = authoritative_negative_ttl(authorities);
@@ -471,13 +471,8 @@ mod tests {
                 Name::from_ascii("ns1.sub.example.").unwrap(),
             )),
         );
-        let referral = CachedResponse::new(
-            ResponseCode::NoError,
-            vec![],
-            vec![ns.clone()],
-            vec![],
-            60,
-        );
+        let referral =
+            CachedResponse::new(ResponseCode::NoError, vec![], vec![ns.clone()], vec![], 60);
         assert_eq!(referral.original_ttl, 0);
 
         let referral_with_provided = CachedResponse::new_with_negative_ttl(

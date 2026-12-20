@@ -118,7 +118,11 @@ mod tests {
             "bad$char.com",
             "bad^char.com",
         ] {
-            assert_eq!(normalize_domain(bad), None, "expected {bad:?} to be rejected");
+            assert_eq!(
+                normalize_domain(bad),
+                None,
+                "expected {bad:?} to be rejected"
+            );
         }
 
         let label_63 = format!("{}.com", "a".repeat(63));

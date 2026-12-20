@@ -113,7 +113,10 @@ pub fn validate_wildcard(raw: &str) -> Result<String, String> {
     if normalized.is_empty() {
         return Err("wildcard must not be empty".to_string());
     }
-    if normalized.contains('*') || normalized.contains('/') || normalized.chars().any(char::is_whitespace) {
+    if normalized.contains('*')
+        || normalized.contains('/')
+        || normalized.chars().any(char::is_whitespace)
+    {
         return Err(format!("invalid service wildcard '{raw}'"));
     }
     if normalized.len() > 253 {

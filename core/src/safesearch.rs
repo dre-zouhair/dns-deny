@@ -9,80 +9,296 @@ pub struct SafeSearchMapping {
 
 pub static MAPPINGS: &[SafeSearchMapping] = &[
     // Google global and regional ccTLDs (keep non-search subdomains like mail.google.com untouched)
-    SafeSearchMapping { pattern: "google.com.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.com.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "images.google.com.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.co.uk.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.co.uk.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.ca.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.ca.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.com.au.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.com.au.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.de.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.de.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.fr.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.fr.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.es.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.es.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.it.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.it.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.nl.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.nl.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.be.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.be.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.ch.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.ch.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.at.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.at.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.ie.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.ie.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.se.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.se.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.no.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.no.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.dk.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.dk.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.fi.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.fi.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.pl.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.pl.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.pt.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.pt.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.co.jp.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.co.jp.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.co.in.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.co.in.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.com.br.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.com.br.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.com.mx.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.com.mx.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.co.nz.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.co.nz.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.co.za.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.co.za.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.co.kr.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.co.kr.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.com.sg.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.com.sg.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.com.hk.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.com.hk.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "google.com.tw.", target: "forcesafesearch.google.com." },
-    SafeSearchMapping { pattern: "www.google.com.tw.", target: "forcesafesearch.google.com." },
+    SafeSearchMapping {
+        pattern: "google.com.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.com.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "images.google.com.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.co.uk.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.co.uk.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.ca.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.ca.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.com.au.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.com.au.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.de.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.de.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.fr.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.fr.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.es.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.es.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.it.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.it.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.nl.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.nl.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.be.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.be.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.ch.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.ch.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.at.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.at.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.ie.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.ie.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.se.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.se.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.no.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.no.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.dk.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.dk.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.fi.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.fi.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.pl.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.pl.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.pt.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.pt.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.co.jp.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.co.jp.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.co.in.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.co.in.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.com.br.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.com.br.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.com.mx.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.com.mx.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.co.nz.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.co.nz.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.co.za.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.co.za.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.co.kr.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.co.kr.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.com.sg.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.com.sg.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.com.hk.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.com.hk.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "google.com.tw.",
+        target: "forcesafesearch.google.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.google.com.tw.",
+        target: "forcesafesearch.google.com.",
+    },
     // YouTube
-    SafeSearchMapping { pattern: "youtube.com.", target: "restrict.youtube.com." },
-    SafeSearchMapping { pattern: "www.youtube.com.", target: "restrict.youtube.com." },
-    SafeSearchMapping { pattern: "m.youtube.com.", target: "restrict.youtube.com." },
-    SafeSearchMapping { pattern: "music.youtube.com.", target: "restrict.youtube.com." },
-    SafeSearchMapping { pattern: "tv.youtube.com.", target: "restrict.youtube.com." },
-    SafeSearchMapping { pattern: "youtube-nocookie.com.", target: "restrict.youtube.com." },
-    SafeSearchMapping { pattern: "www.youtube-nocookie.com.", target: "restrict.youtube.com." },
+    SafeSearchMapping {
+        pattern: "youtube.com.",
+        target: "restrict.youtube.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.youtube.com.",
+        target: "restrict.youtube.com.",
+    },
+    SafeSearchMapping {
+        pattern: "m.youtube.com.",
+        target: "restrict.youtube.com.",
+    },
+    SafeSearchMapping {
+        pattern: "music.youtube.com.",
+        target: "restrict.youtube.com.",
+    },
+    SafeSearchMapping {
+        pattern: "tv.youtube.com.",
+        target: "restrict.youtube.com.",
+    },
+    SafeSearchMapping {
+        pattern: "youtube-nocookie.com.",
+        target: "restrict.youtube.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.youtube-nocookie.com.",
+        target: "restrict.youtube.com.",
+    },
     // Bing
-    SafeSearchMapping { pattern: "bing.com.", target: "strict.bing.com." },
-    SafeSearchMapping { pattern: "www.bing.com.", target: "strict.bing.com." },
-    SafeSearchMapping { pattern: "www2.bing.com.", target: "strict.bing.com." },
-    SafeSearchMapping { pattern: "www3.bing.com.", target: "strict.bing.com." },
-    SafeSearchMapping { pattern: "cn.bing.com.", target: "strict.bing.com." },
-    SafeSearchMapping { pattern: "global.bing.com.", target: "strict.bing.com." },
+    SafeSearchMapping {
+        pattern: "bing.com.",
+        target: "strict.bing.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www.bing.com.",
+        target: "strict.bing.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www2.bing.com.",
+        target: "strict.bing.com.",
+    },
+    SafeSearchMapping {
+        pattern: "www3.bing.com.",
+        target: "strict.bing.com.",
+    },
+    SafeSearchMapping {
+        pattern: "cn.bing.com.",
+        target: "strict.bing.com.",
+    },
+    SafeSearchMapping {
+        pattern: "global.bing.com.",
+        target: "strict.bing.com.",
+    },
 ];
 
 static PARSED_MAPPINGS: LazyLock<Vec<(Name, Name)>> = LazyLock::new(|| {

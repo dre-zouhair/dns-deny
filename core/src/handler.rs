@@ -185,11 +185,8 @@ mod tests {
         assert!(standard_lookup_answer(Ok(forged), true, false).is_err());
 
         // When validation is disabled, unverified answers pass with AD cleared.
-        let unverified = Record::from_rdata(
-            name,
-            60,
-            hickory_proto::rr::RData::A(A::new(192, 0, 2, 3)),
-        );
+        let unverified =
+            Record::from_rdata(name, 60, hickory_proto::rr::RData::A(A::new(192, 0, 2, 3)));
         let lookup = Lookup::new_with_max_ttl(
             Query::query(Name::from_ascii("example.com.").unwrap(), RecordType::A),
             [unverified],
@@ -217,7 +214,10 @@ mod tests {
         );
 
         let stripped = standard_lookup_answer(
-            Ok(Lookup::new_with_max_ttl(query.clone(), [a.clone(), nsec.clone()])),
+            Ok(Lookup::new_with_max_ttl(
+                query.clone(),
+                [a.clone(), nsec.clone()],
+            )),
             false,
             false,
         )
@@ -225,12 +225,9 @@ mod tests {
         assert_eq!(stripped.answers.len(), 1);
         assert_eq!(stripped.answers[0].record_type(), RecordType::A);
 
-        let kept = standard_lookup_answer(
-            Ok(Lookup::new_with_max_ttl(query, [a, nsec])),
-            false,
-            true,
-        )
-        .unwrap();
+        let kept =
+            standard_lookup_answer(Ok(Lookup::new_with_max_ttl(query, [a, nsec])), false, true)
+                .unwrap();
         assert_eq!(kept.answers.len(), 2);
     }
 
@@ -254,7 +251,10 @@ mod tests {
             ),
         );
         let mut no_records = NoRecords::new(
-            Query::query(Name::from_ascii("missing.example.com.").unwrap(), RecordType::A),
+            Query::query(
+                Name::from_ascii("missing.example.com.").unwrap(),
+                RecordType::A,
+            ),
             ResponseCode::NXDomain,
         );
         no_records.soa = Some(Box::new(soa));
@@ -1118,22 +1118,14 @@ impl DnsHandler {
     ) -> Result<(ResponseCode, Vec<Record>, Vec<Record>), String> {
         if let Some(cached) = self.l1_cache.get(key) {
             if let Some(sections) = cached.sections_at(Instant::now()) {
-                return Ok((
-                    cached.response_code,
-                    sections.0.clone(),
-                    sections.1.clone(),
-                ));
+                return Ok((cached.response_code, sections.0.clone(), sections.1.clone()));
             }
             self.l1_cache.remove(key);
         }
         if let Some(cached) = self.l2_cache.get(key).await {
             if let Some(sections) = cached.sections_at(Instant::now()) {
                 self.l1_cache.insert(key.clone(), cached.clone());
-                return Ok((
-                    cached.response_code,
-                    sections.0.clone(),
-                    sections.1.clone(),
-                ));
+                return Ok((cached.response_code, sections.0.clone(), sections.1.clone()));
             }
             self.l2_cache.remove(key).await;
         }
@@ -1471,7 +1463,8 @@ fn build_doh_query(
     dnssec_validation: bool,
 ) -> hickory_proto::op::Message {
     // RFC 8484 §4.1 recommends message ID 0 on DoH queries for HTTP cacheability.
-    let mut msg = hickory_proto::op::Message::new(0, hickory_proto::op::MessageType::Query, op_code);
+    let mut msg =
+        hickory_proto::op::Message::new(0, hickory_proto::op::MessageType::Query, op_code);
     // Coalesced followers expect a recursive answer even if the leader sent RD=0.
     msg.metadata.recursion_desired = true;
     msg.metadata.checking_disabled = !dnssec_validation && checking_disabled;

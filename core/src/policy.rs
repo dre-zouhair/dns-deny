@@ -299,7 +299,14 @@ fn minute(value: &str) -> Result<u32, String> {
     }
     Ok(hour * 60 + minute)
 }
-fn window_matches(days: u8, start: u32, end: u32, today: u32, yesterday: u32, current: u32) -> bool {
+fn window_matches(
+    days: u8,
+    start: u32,
+    end: u32,
+    today: u32,
+    yesterday: u32,
+    current: u32,
+) -> bool {
     if start == end {
         // Equal start and end represents a full 24-hour window on the listed days.
         days & (1 << today) != 0

@@ -37,11 +37,10 @@ fn rdata_heap_weight(data: &RData) -> usize {
                 .len()
                 .saturating_mul(size_of::<usize>() * 4),
         ),
-        RData::SVCB(svcb) => svcb.target_name.len().saturating_add(
-            svcb.svc_params
-                .len()
-                .saturating_mul(size_of::<usize>() * 4),
-        ),
+        RData::SVCB(svcb) => svcb
+            .target_name
+            .len()
+            .saturating_add(svcb.svc_params.len().saturating_mul(size_of::<usize>() * 4)),
         RData::Unknown { rdata, .. } => rdata.anything.len(),
         _ => size_of::<RData>(),
     }
@@ -258,7 +257,10 @@ mod tests {
         let expected_payload =
             size_of::<CachedResponse>() + capacity * size_of::<Record>() + record_name_len;
         let expected_weight = (expected_payload + size_of::<CacheKey>() + key.name.len()) * 2;
-        assert_eq!(cached_response_weight(&key, &response), expected_weight as u32);
+        assert_eq!(
+            cached_response_weight(&key, &response),
+            expected_weight as u32
+        );
     }
 
     #[tokio::test]

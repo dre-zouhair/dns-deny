@@ -588,7 +588,9 @@ impl BlocklistUpdater {
                 "Invalid domain pattern",
             ));
         };
-        self.change_rule(normalized, action, false).await.map(|_| ())
+        self.change_rule(normalized, action, false)
+            .await
+            .map(|_| ())
     }
 
     pub async fn remove_local_rule(
@@ -1538,9 +1540,7 @@ impl BlocklistUpdater {
         // rather than recompiling every pattern one by one.
         match RegexFilter::new(&allow, &deny) {
             Ok(filter) => Ok(filter),
-            Err(regex::Error::Syntax(_)) => {
-                RegexFilter::new(&keep_valid(allow), &keep_valid(deny))
-            }
+            Err(regex::Error::Syntax(_)) => RegexFilter::new(&keep_valid(allow), &keep_valid(deny)),
             Err(error) => Err(error),
         }
     }
@@ -2495,7 +2495,13 @@ mod import_security_tests {
             .add_local_rule("  Mixed.Case.Example.  ".into(), RuleAction::Deny)
             .await
             .unwrap();
-        assert!(updater.local_denies.lock().await.contains("mixed.case.example"));
+        assert!(
+            updater
+                .local_denies
+                .lock()
+                .await
+                .contains("mixed.case.example")
+        );
         assert!(
             updater
                 .add_local_rule("*.bad.example".into(), RuleAction::Deny)

@@ -256,10 +256,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut urls = Vec::with_capacity(1 + conf.doh_upstreams.len());
             urls.push(conf.encrypted_upstream_url.clone());
             urls.extend(conf.doh_upstreams.iter().cloned());
-            info!(
-                "Initializing DNS-over-HTTPS (DoH) upstream(s): {:?}",
-                urls
-            );
+            info!("Initializing DNS-over-HTTPS (DoH) upstream(s): {:?}", urls);
             Some(Arc::new(core_dns::doh::DohClient::with_upstreams(urls)?))
         } else {
             None
@@ -443,9 +440,9 @@ mod startup_tests {
         assert!(parse_dns_port(Ok("abc".to_string())).is_err());
         assert!(parse_dns_port(Ok("".to_string())).is_err());
         assert!(
-            parse_dns_port(Err(env::VarError::NotUnicode(
-                std::ffi::OsString::from("bad")
-            )))
+            parse_dns_port(Err(env::VarError::NotUnicode(std::ffi::OsString::from(
+                "bad"
+            ))))
             .is_err()
         );
     }

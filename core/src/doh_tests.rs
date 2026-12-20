@@ -179,7 +179,10 @@ async fn doh_validates_signatures_denials_and_rejects_tampering_despite_ad() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let transport = DohTransport {
         client: Client::builder().no_proxy().build().unwrap(),
-        urls: vec![format!("http://{}/dns-query", listener.local_addr().unwrap())],
+        urls: vec![format!(
+            "http://{}/dns-query",
+            listener.local_addr().unwrap()
+        )],
     };
     let mut anchors = TrustAnchors::empty();
     anchors.insert(&zone.key.to_public_key().unwrap());
