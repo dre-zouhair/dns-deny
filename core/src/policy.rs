@@ -350,6 +350,9 @@ impl ScheduleIndex {
         }
         Ok(index)
     }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_device.is_empty()
+    }
     pub(crate) fn blocks_unknown(&self, now: DateTime<Local>) -> bool {
         let today = now.weekday().num_days_from_monday();
         let yesterday = (today + 6) % 7;

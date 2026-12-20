@@ -298,6 +298,8 @@ pub fn now_epoch() -> i64 {
 /// double, so the admin UI can compare it without precision loss.
 pub const INDEFINITE_PAUSE_EPOCH: i64 = 253_402_300_799;
 pub const MAX_DEVICE_PAUSE_DURATION_SECS: u64 = 48 * 60 * 60;
+pub const MAX_PAUSE_DURATION_SECS: u64 = 365 * 24 * 60 * 60; // 1 year
+pub const MAX_LOGGING_RETENTION_DAYS: i64 = 3650; // 10 years
 pub const MAX_RATELIMIT_WINDOW_DURATION_SECS: u64 = 86_400; // 24 hours
 
 /// A single pausable unit of protection: the whole server, one blocklist
@@ -376,6 +378,38 @@ pub fn build_name_server_config(upstream: &UpstreamConfig) -> Result<NameServerC
     Ok(config)
 }
 
+fn validate_upstream(label: &str, index: usize, upstream: &UpstreamConfig) -> Result<(), String> {
+    if let Err(error) = parse_upstream_address(&upstream.address) {
+        return Err(format!(
+            "{label}[{index}]: address '{}' is invalid: {error}",
+            upstream.address
+        ));
+    }
+
+    match upstream.protocol.as_str() {
+        "udp" | "tcp" => {}
+        "dot" | "doh" => {
+            if upstream
+                .tls_sni
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(format!(
+                    "{label}[{index}]: protocol '{}' requires tls_sni to be set",
+                    upstream.protocol
+                ));
+            }
+        }
+        other => {
+            return Err(format!(
+                "{label}[{index}]: unknown protocol '{other}' — must be udp, tcp, dot, or doh"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 impl Config {
     pub fn allowed_client_nets(&self) -> Result<Vec<IpNet>, String> {
         self.allowed_client_cidrs
@@ -418,20 +452,47 @@ impl Config {
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error>> {
         let contents = fs::read_to_string(path)?;
         let mut config: Config = toml::from_str(&contents)?;
-        for (id, policy) in &config.device_policies {
-            if policy == "whitelist"
-                && let Ok(ip) = id.trim().parse::<IpAddr>()
-            {
-                config
-                    .device_policy_ip_overrides
-                    .insert(ip.to_string(), true);
+        config.normalize_device_policy_ip_overrides();
+        let has_mac_whitelist = config.device_policies.iter().any(|(id, policy)| {
+            policy == "whitelist" && normalize_device_identifier(id).parse::<IpAddr>().is_err()
+        });
+        if has_mac_whitelist {
+            config.quarantine_legacy_ip_whitelists();
+        } else {
+            for (id, policy) in &config.device_policies {
+                if policy == "whitelist"
+                    && let Ok(ip) = id.trim().parse::<IpAddr>()
+                {
+                    // Never overwrite an explicit `false` quarantine marker.
+                    config
+                        .device_policy_ip_overrides
+                        .entry(ip.to_string())
+                        .or_insert(true);
+                }
             }
         }
         config.hash_configured_api_token()?;
         Ok(config)
     }
 
+    fn normalize_device_policy_ip_overrides(&mut self) {
+        if self.device_policy_ip_overrides.is_empty() {
+            return;
+        }
+        let mut normalized = std::collections::BTreeMap::new();
+        for (key, confirmed) in std::mem::take(&mut self.device_policy_ip_overrides) {
+            let canon = normalize_device_identifier(&key);
+            // If duplicate unnormalized spellings disagree, keep quarantine (`false`).
+            normalized
+                .entry(canon)
+                .and_modify(|existing: &mut bool| *existing &= confirmed)
+                .or_insert(confirmed);
+        }
+        self.device_policy_ip_overrides = normalized;
+    }
+
     fn quarantine_legacy_ip_whitelists(&mut self) {
+        self.normalize_device_policy_ip_overrides();
         if self.device_policies.iter().any(|(id, policy)| {
             policy == "whitelist" && normalize_device_identifier(id).parse::<IpAddr>().is_err()
         }) {
@@ -464,39 +525,11 @@ impl Config {
         }
 
         for (i, upstream) in self.upstreams.iter().enumerate() {
-            if let Err(error) = parse_upstream_address(&upstream.address) {
-                return Err(format!(
-                    "upstream[{}]: address '{}' is invalid: {}",
-                    i, upstream.address, error
-                ));
-            }
-
-            match upstream.protocol.as_str() {
-                "udp" | "tcp" => {}
-                "dot" | "doh" => {
-                    if upstream.tls_sni.is_none() {
-                        return Err(format!(
-                            "upstream[{}]: protocol '{}' requires tls_sni to be set",
-                            i, upstream.protocol
-                        ));
-                    }
-                }
-                other => {
-                    return Err(format!(
-                        "upstream[{}]: unknown protocol '{}' — must be udp, tcp, dot, or doh",
-                        i, other
-                    ));
-                }
-            }
+            validate_upstream("upstream", i, upstream)?;
         }
 
         for (i, upstream) in self.auto_block_upstreams.iter().enumerate() {
-            if let Err(error) = parse_upstream_address(&upstream.address) {
-                return Err(format!(
-                    "auto_block_upstreams[{}]: address '{}' is invalid: {}",
-                    i, upstream.address, error
-                ));
-            }
+            validate_upstream("auto_block_upstreams", i, upstream)?;
         }
 
         // ── Bind addresses ─────────────────────────────────────────────────
@@ -608,8 +641,12 @@ impl Config {
             if self.logging_db_path.is_empty() {
                 return Err("logging_db_path must not be empty when logging is enabled".to_string());
             }
-            if self.logging_retention_days <= 0 {
-                return Err("logging_retention_days must be > 0".to_string());
+            if self.logging_retention_days <= 0
+                || self.logging_retention_days > MAX_LOGGING_RETENTION_DAYS
+            {
+                return Err(format!(
+                    "logging_retention_days must be between 1 and {MAX_LOGGING_RETENTION_DAYS}"
+                ));
             }
             if self.logging_channel_capacity == 0 {
                 return Err("logging_channel_capacity must be > 0".to_string());
@@ -634,8 +671,12 @@ impl Config {
             }
         }
 
-        if self.protection_pause_default_duration_secs == 0 {
-            return Err("protection_pause_default_duration_secs must be > 0".to_string());
+        if self.protection_pause_default_duration_secs == 0
+            || self.protection_pause_default_duration_secs > MAX_PAUSE_DURATION_SECS
+        {
+            return Err(format!(
+                "protection_pause_default_duration_secs must be between 1 and {MAX_PAUSE_DURATION_SECS}"
+            ));
         }
 
         Ok(())
@@ -679,9 +720,7 @@ impl Config {
             PauseScope::Device(id) => self
                 .device_pauses
                 .iter()
-                .find(|(key, _)| {
-                    normalize_device_identifier(key) == normalize_device_identifier(id)
-                })
+                .find(|(key, _)| device_identifiers_match(key, id))
                 .map(|(_, until)| *until),
         };
         until.is_some_and(|t| t > now_epoch)
@@ -707,7 +746,8 @@ impl Config {
         duration_secs: Option<u64>,
     ) -> i64 {
         let secs = duration_secs.unwrap_or(self.protection_pause_default_duration_secs);
-        let until = now_epoch.saturating_add(secs as i64);
+        let delta = i64::try_from(secs).unwrap_or(i64::MAX);
+        let until = now_epoch.saturating_add(delta).min(INDEFINITE_PAUSE_EPOCH);
         self.set_paused_until(scope, until);
         until
     }
@@ -745,9 +785,8 @@ impl Config {
             PauseScope::Service(id) => self.service_pauses.remove(id).is_some(),
             PauseScope::Device(id) => {
                 let before = self.device_pauses.len();
-                self.device_pauses.retain(|key, _| {
-                    normalize_device_identifier(key) != normalize_device_identifier(id)
-                });
+                self.device_pauses
+                    .retain(|key, _| !device_identifiers_match(key, id));
                 before != self.device_pauses.len()
             }
         }
@@ -819,7 +858,13 @@ pub fn device_identifiers_match(a: &str, b: &str) -> bool {
             c.to_ascii_lowercase()
         }
     };
-    a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(x, y)| canon(x) == canon(y))
+    if a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(x, y)| canon(x) == canon(y)) {
+        return true;
+    }
+    match (a.parse::<IpAddr>(), b.parse::<IpAddr>()) {
+        (Ok(ip_a), Ok(ip_b)) => ip_a == ip_b,
+        _ => false,
+    }
 }
 
 fn build_device_policy_index(
@@ -919,6 +964,9 @@ impl RuntimeConfigSnapshot {
     ) -> crate::policy::DevicePolicy {
         use crate::policy::DevicePolicy;
         if !self.config.device_blocking_enabled
+            || (self.device_policies.is_empty()
+                && self.device_pauses.is_empty()
+                && self.device_schedules.is_empty())
             || self.config.is_paused(&PauseScope::Global, now.timestamp())
         {
             return DevicePolicy::Filtered;
@@ -2074,6 +2122,77 @@ pub(crate) mod tests {
         c.protection_pause_default_duration_secs = 0;
         let err = c.validate().unwrap_err();
         assert!(err.contains("protection_pause_default_duration_secs"));
+
+        c.protection_pause_default_duration_secs = MAX_PAUSE_DURATION_SECS + 1;
+        assert!(c.validate().unwrap_err().contains("protection_pause_default_duration_secs"));
+    }
+
+    #[test]
+    fn test_pause_for_large_duration_saturates_instead_of_wrapping() {
+        let mut c = base_config();
+        let now = 1_000_000;
+        let until = c.pause_for(&PauseScope::Global, now, Some(u64::MAX));
+        assert_eq!(until, INDEFINITE_PAUSE_EPOCH);
+        assert!(c.is_paused(&PauseScope::Global, now));
+    }
+
+    #[test]
+    fn test_auto_block_upstreams_validate_protocol_and_sni() {
+        let mut c = base_config();
+        c.auto_block_upstreams.push(UpstreamConfig {
+            address: "1.1.1.2".into(),
+            protocol: "quic".into(),
+            tls_sni: None,
+            doh_path: None,
+        });
+        assert!(c.validate().unwrap_err().contains("auto_block_upstreams[0]"));
+
+        c.auto_block_upstreams[0].protocol = "dot".into();
+        c.auto_block_upstreams[0].tls_sni = None;
+        assert!(c.validate().unwrap_err().contains("tls_sni"));
+
+        c.auto_block_upstreams[0].tls_sni = Some("security.cloudflare-dns.com".into());
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn test_logging_retention_days_upper_bound() {
+        let mut c = base_config();
+        c.logging_retention_days = MAX_LOGGING_RETENTION_DAYS + 1;
+        assert!(c.validate().unwrap_err().contains("logging_retention_days"));
+    }
+
+    #[test]
+    fn test_load_preserves_false_override_and_quarantines_legacy_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        let mut cfg = base_config();
+        cfg.device_policies.insert("192.0.2.1".into(), "whitelist".into());
+        cfg.device_policies.insert("aa:bb:cc:dd:ee:01".into(), "whitelist".into());
+        cfg.device_policy_ip_overrides.insert("192.0.2.1".into(), false);
+        std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.device_policy_ip_overrides.get("192.0.2.1"), Some(&false));
+
+        // Even with no explicit override entry, legacy IP+MAC pair must be quarantined.
+        cfg.device_policy_ip_overrides.clear();
+        std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.device_policy_ip_overrides.get("192.0.2.1"), Some(&false));
+
+        // Explicit false on a solo IP whitelist must not be overwritten to true.
+        cfg.device_policies.remove("aa:bb:cc:dd:ee:01");
+        cfg.device_policy_ip_overrides.insert("192.0.2.1".into(), false);
+        std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.device_policy_ip_overrides.get("192.0.2.1"), Some(&false));
+    }
+
+    #[test]
+    fn test_device_identifiers_match_handles_ipv6_compression() {
+        assert!(device_identifiers_match("2001:0DB8::0001", "2001:db8::1"));
+        assert!(!device_identifiers_match("2001:db8::1", "2001:db8::2"));
     }
 
     #[tokio::test]
