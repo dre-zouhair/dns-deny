@@ -1458,8 +1458,10 @@ impl BlocklistUpdater {
     /// Builds the exact/trie/regex filter structures from collected rules.
     /// CPU-bound; call from a blocking thread.
     fn build_snapshot(inputs: RuleInputs) -> Result<FilterSnapshot, regex::Error> {
-        let mut exact_allow_set = HashSet::new();
-        let mut exact_deny_set = HashSet::new();
+        // The subdomain trie matches both exact names and any subdomains.
+        // Insert directly into the trie without building intermediate HashSets.
+        let exact = ExactFilter::new();
+        let mut trie = SubdomainTrie::new();
         let mut regex_allow_set = HashSet::new();
         let mut regex_deny_set = HashSet::new();
 
@@ -1468,12 +1470,12 @@ impl BlocklistUpdater {
                 match (rule.action, rule.rule_type) {
                     (RuleAction::Allow, RuleType::Exact) => {
                         if let Ok(name) = Name::from_str(&rule.pattern) {
-                            exact_allow_set.insert(name);
+                            trie.insert_allow(&name);
                         }
                     }
                     (RuleAction::Deny, RuleType::Exact) => {
                         if let Ok(name) = Name::from_str(&rule.pattern) {
-                            exact_deny_set.insert(name);
+                            trie.insert_deny(&name);
                         }
                     }
                     (RuleAction::Allow, RuleType::Regex) => {
@@ -1486,35 +1488,18 @@ impl BlocklistUpdater {
             }
         }
 
-        exact_allow_set.extend(
-            inputs
-                .local_allows
-                .iter()
-                .filter_map(|p| Name::from_str(p).ok()),
-        );
-        exact_deny_set.extend(
-            inputs
-                .local_denies
-                .iter()
-                .chain(&inputs.auto_denies)
-                .filter_map(|p| Name::from_str(p).ok()),
-        );
+        for p in &inputs.local_allows {
+            if let Ok(name) = Name::from_str(p) {
+                trie.insert_allow(&name);
+            }
+        }
+        for p in inputs.local_denies.iter().chain(&inputs.auto_denies) {
+            if let Ok(name) = Name::from_str(p) {
+                trie.insert_deny(&name);
+            }
+        }
         regex_allow_set.extend(inputs.regex_allows);
         regex_deny_set.extend(inputs.regex_denies);
-
-        // The subdomain trie matches both exact names and any subdomains.
-        // Inserting exact rules only into the trie avoids storing every domain
-        // twice in memory (once in ExactFilter HashSet and once in SubdomainTrie).
-        let exact = ExactFilter::new();
-        let mut trie = SubdomainTrie::new();
-
-        for name in &exact_allow_set {
-            trie.insert_allow(name);
-        }
-
-        for name in &exact_deny_set {
-            trie.insert_deny(name);
-        }
 
         let allow_regex: Vec<String> = regex_allow_set.into_iter().collect();
         let deny_regex: Vec<String> = regex_deny_set.into_iter().collect();

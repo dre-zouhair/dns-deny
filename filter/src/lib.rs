@@ -68,18 +68,24 @@ impl FilterEngine {
     /// Checks the name against the filter rules, caching results in the verdict cache.
     pub fn check(&self, name: &Name) -> FilterVerdict {
         let snapshot = self.snapshot.load();
-        if let Some(cached) = snapshot.verdict_cache.get(name) {
-            return cached;
+        // Name equality and hashing include is_fqdn; normalize keys so FQDN and
+        // non-FQDN lookups share a single cache entry.
+        if name.is_fqdn() {
+            if let Some(cached) = snapshot.verdict_cache.get(name) {
+                return cached;
+            }
+            let verdict = snapshot.verdict(name);
+            snapshot.verdict_cache.insert(name.clone(), verdict);
+            return verdict;
         }
 
-        let verdict = match snapshot.rules.check(name) {
-            Some(true) => FilterVerdict::Allow,
-            Some(false) => FilterVerdict::Block,
-            None => FilterVerdict::Pass,
-        };
-
-        snapshot.verdict_cache.insert(name.clone(), verdict);
-
+        let mut key = name.clone();
+        key.set_fqdn(true);
+        if let Some(cached) = snapshot.verdict_cache.get(&key) {
+            return cached;
+        }
+        let verdict = snapshot.verdict(&key);
+        snapshot.verdict_cache.insert(key, verdict);
         verdict
     }
 }
@@ -92,6 +98,14 @@ impl FilterState {
                 .max_capacity(MAX_VERDICT_CACHE_ENTRIES)
                 .time_to_live(VERDICT_CACHE_TTL)
                 .build(),
+        }
+    }
+
+    fn verdict(&self, name: &Name) -> FilterVerdict {
+        match self.rules.check(name) {
+            Some(true) => FilterVerdict::Allow,
+            Some(false) => FilterVerdict::Block,
+            None => FilterVerdict::Pass,
         }
     }
 }
@@ -265,5 +279,25 @@ mod tests {
             engine.check(&Name::from_str("bad.com.").unwrap()),
             FilterVerdict::Pass
         );
+    }
+
+    #[test]
+    fn test_verdict_cache_normalizes_fqdn_key() {
+        let mut exact = ExactFilter::new();
+        exact.insert_deny(Name::from_str("bad.example.").unwrap());
+        let engine = FilterEngine::new(FilterSnapshot::new(
+            exact,
+            SubdomainTrie::new(),
+            RegexFilter::empty(),
+        ));
+
+        let non_fqdn = Name::from_str("bad.example").unwrap();
+        let fqdn = Name::from_str("bad.example.").unwrap();
+        assert!(!non_fqdn.is_fqdn());
+        assert!(fqdn.is_fqdn());
+
+        assert_eq!(engine.check(&non_fqdn), FilterVerdict::Block);
+        assert_eq!(engine.check(&fqdn), FilterVerdict::Block);
+        assert_eq!(engine.cache_entry_count(), 1);
     }
 }

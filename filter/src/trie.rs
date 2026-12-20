@@ -1,5 +1,5 @@
+use ahash::AHashMap;
 use hickory_proto::rr::Name;
-use std::collections::HashMap;
 
 /// Longest DNS label permitted by RFC 1035.
 const MAX_LABEL_LEN: usize = 63;
@@ -7,7 +7,7 @@ const MAX_LABEL_LEN: usize = 63;
 #[derive(Default, Debug)]
 pub struct TrieNode {
     // Byte keys allow borrowed lookups from a reusable buffer without per-label allocations.
-    pub children: HashMap<Vec<u8>, TrieNode>,
+    pub children: AHashMap<Vec<u8>, TrieNode>,
     pub is_terminal: bool,
 }
 
@@ -15,9 +15,14 @@ impl TrieNode {
     pub fn insert(&mut self, labels: &[Vec<u8>]) {
         let mut current = self;
         for label in labels {
+            if current.is_terminal {
+                // A broader ancestor rule already matches every descendant.
+                return;
+            }
             current = current.children.entry(label.clone()).or_default();
         }
         current.is_terminal = true;
+        current.children.clear();
     }
 
     /// Walk the name from its TLD inward, using stack storage for each label.
@@ -152,5 +157,21 @@ mod tests {
         trie.insert_deny(&Name::from_str("example.com.").unwrap());
         // The root name has no labels; it must not be treated as a match.
         assert!(!trie.check_deny(&Name::root()));
+    }
+
+    #[test]
+    fn test_terminal_nodes_prune_and_skip_descendants() {
+        let mut trie = SubdomainTrie::new();
+        trie.insert_deny(&Name::from_str("sub.example.com.").unwrap());
+        trie.insert_deny(&Name::from_str("example.com.").unwrap());
+        trie.insert_deny(&Name::from_str("other.sub.example.com.").unwrap());
+
+        let com = &trie.deny_root.children[b"com".as_slice()];
+        let example = &com.children[b"example".as_slice()];
+        assert!(example.is_terminal);
+        assert!(example.children.is_empty());
+        assert!(trie.check_deny(&Name::from_str("example.com.").unwrap()));
+        assert!(trie.check_deny(&Name::from_str("sub.example.com.").unwrap()));
+        assert!(trie.check_deny(&Name::from_str("other.sub.example.com.").unwrap()));
     }
 }

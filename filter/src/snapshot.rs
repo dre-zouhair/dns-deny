@@ -15,24 +15,32 @@ impl FilterSnapshot {
     }
 
     pub fn check(&self, name: &Name) -> Option<bool> {
-        // Format only when a regex direction is actually reached, and reuse it.
-        let regex_str = std::cell::OnceCell::new();
-        let regex_name = || regex_str.get_or_init(|| RegexFilter::name_str(name));
-
         // Allows take precedence across all tiers, including a broad trie allow
         // paired with an exact deny from a different list.
-        if self.exact.check_allow(name)
-            || self.trie.check_allow(name)
-            || (self.regex.has_allow() && self.regex.check_allow_str(regex_name()))
-        {
+        if self.exact.check_allow(name) || self.trie.check_allow(name) {
             return Some(true);
         }
 
-        if self.exact.check_deny(name)
-            || self.trie.check_deny(name)
-            || (self.regex.has_deny() && self.regex.check_deny_str(regex_name()))
-        {
+        let has_allow_regex = self.regex.has_allow();
+        let has_deny_regex = self.regex.has_deny();
+
+        if !has_allow_regex && (self.exact.check_deny(name) || self.trie.check_deny(name)) {
             return Some(false);
+        }
+
+        if has_allow_regex || has_deny_regex {
+            return RegexFilter::with_name_str(name, |regex_name| {
+                if has_allow_regex && self.regex.check_allow_str(regex_name) {
+                    return Some(true);
+                }
+                if self.exact.check_deny(name)
+                    || self.trie.check_deny(name)
+                    || (has_deny_regex && self.regex.check_deny_str(regex_name))
+                {
+                    return Some(false);
+                }
+                None
+            });
         }
 
         None

@@ -88,6 +88,42 @@ impl RegexFilter {
         s
     }
 
+    /// Formats an ASCII DNS name lowercased without a trailing dot into `buf`,
+    /// avoiding heap allocation on the hot path. Returns `None` if a label
+    /// contains special bytes that require `Display` escaping or exceeds `buf`.
+    pub fn format_name_stack<'a>(name: &Name, buf: &'a mut [u8; 255]) -> Option<&'a str> {
+        let mut pos = 0;
+        for (i, label) in name.iter().enumerate() {
+            if i > 0 {
+                if pos >= buf.len() {
+                    return None;
+                }
+                buf[pos] = b'.';
+                pos += 1;
+            }
+            if label.len() > buf.len() - pos {
+                return None;
+            }
+            for &b in label {
+                if !matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_') {
+                    return None;
+                }
+                buf[pos] = b.to_ascii_lowercase();
+                pos += 1;
+            }
+        }
+        std::str::from_utf8(&buf[..pos]).ok()
+    }
+
+    pub(crate) fn with_name_str<R>(name: &Name, f: impl FnOnce(&str) -> R) -> R {
+        let mut buf = [0u8; 255];
+        if let Some(s) = Self::format_name_stack(name, &mut buf) {
+            f(s)
+        } else {
+            f(&Self::name_str(name))
+        }
+    }
+
     pub fn has_allow(&self) -> bool {
         !self.allow_set.is_empty()
     }
@@ -112,11 +148,11 @@ impl RegexFilter {
     }
 
     pub fn check_allow(&self, name: &Name) -> bool {
-        !self.allow_set.is_empty() && self.check_allow_str(&Self::name_str(name))
+        !self.allow_set.is_empty() && Self::with_name_str(name, |s| self.check_allow_str(s))
     }
 
     pub fn check_deny(&self, name: &Name) -> bool {
-        !self.deny_set.is_empty() && self.check_deny_str(&Self::name_str(name))
+        !self.deny_set.is_empty() && Self::with_name_str(name, |s| self.check_deny_str(s))
     }
 
     pub fn check(&self, name: &Name) -> Option<bool> {
@@ -124,17 +160,15 @@ impl RegexFilter {
             return None;
         }
 
-        let name_str = Self::name_str(name);
-
-        if self.check_allow_str(&name_str) {
-            return Some(true);
-        }
-
-        if self.check_deny_str(&name_str) {
-            return Some(false);
-        }
-
-        None
+        Self::with_name_str(name, |name_str| {
+            if self.check_allow_str(name_str) {
+                return Some(true);
+            }
+            if self.check_deny_str(name_str) {
+                return Some(false);
+            }
+            None
+        })
     }
 }
 
@@ -162,5 +196,15 @@ mod tests {
     fn test_syntax_error_returns_syntax_variant_immediately() {
         let err = RegexFilter::new(&["^ok$".to_string()], &["(unclosed".to_string()]);
         assert!(matches!(err, Err(regex::Error::Syntax(_))));
+    }
+
+    #[test]
+    fn test_format_name_stack_lowercases_and_strips_trailing_dot() {
+        let name = Name::from_str("Ads.Example_1.COM.").unwrap();
+        let mut buf = [0u8; 255];
+        assert_eq!(
+            RegexFilter::format_name_stack(&name, &mut buf),
+            Some("ads.example_1.com")
+        );
     }
 }
