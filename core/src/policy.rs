@@ -183,6 +183,70 @@ mod tests {
         let result = evaluate_schedule_policy("192.168.1.99", None, &[schedule]);
         assert_eq!(result, None);
     }
+
+    #[test]
+    fn test_mac_schedule_takes_precedence_over_earlier_ip_schedule() {
+        use chrono::TimeZone;
+        let ip_schedule = DeviceSchedule {
+            ip: "192.168.1.50".to_string(),
+            policy: "whitelist".to_string(),
+            days: vec!["sat".to_string()],
+            start_time: "00:00".to_string(),
+            end_time: "23:59".to_string(),
+        };
+        let mac_schedule = DeviceSchedule {
+            ip: "aa:bb:cc:dd:ee:01".to_string(),
+            policy: "block".to_string(),
+            days: vec!["sat".to_string()],
+            start_time: "00:00".to_string(),
+            end_time: "23:59".to_string(),
+        };
+        let saturday_noon = Local.with_ymd_and_hms(2024, 1, 6, 12, 0, 0).unwrap();
+        let result = evaluate_schedule_policy_at(
+            saturday_noon,
+            "192.168.1.50",
+            Some("aa:bb:cc:dd:ee:01"),
+            &[ip_schedule, mac_schedule],
+        );
+        assert_eq!(result, Some("block".to_string()));
+    }
+
+    #[test]
+    fn test_equal_start_and_end_matches_full_day() {
+        use chrono::TimeZone;
+        let schedule = DeviceSchedule {
+            ip: "192.168.1.50".to_string(),
+            policy: "block".to_string(),
+            days: vec!["sat".to_string()],
+            start_time: "08:00".to_string(),
+            end_time: "08:00".to_string(),
+        };
+        let sat_midnight = Local.with_ymd_and_hms(2024, 1, 6, 0, 0, 0).unwrap();
+        let sat_late = Local.with_ymd_and_hms(2024, 1, 6, 23, 59, 0).unwrap();
+        let sun_morning = Local.with_ymd_and_hms(2024, 1, 7, 8, 0, 0).unwrap();
+        assert_eq!(
+            evaluate_schedule_policy_at(
+                sat_midnight,
+                "192.168.1.50",
+                None,
+                std::slice::from_ref(&schedule)
+            ),
+            Some("block".to_string())
+        );
+        assert_eq!(
+            evaluate_schedule_policy_at(
+                sat_late,
+                "192.168.1.50",
+                None,
+                std::slice::from_ref(&schedule)
+            ),
+            Some("block".to_string())
+        );
+        assert_eq!(
+            evaluate_schedule_policy_at(sun_morning, "192.168.1.50", None, &[schedule]),
+            None
+        );
+    }
 }
 
 /// Parsed once per configuration publication, indexed by canonical identity.
@@ -233,6 +297,18 @@ fn minute(value: &str) -> Result<u32, String> {
     }
     Ok(hour * 60 + minute)
 }
+fn window_matches(days: u8, start: u32, end: u32, today: u32, yesterday: u32, current: u32) -> bool {
+    if start == end {
+        // Equal start and end represents a full 24-hour window on the listed days.
+        days & (1 << today) != 0
+    } else if start < end {
+        days & (1 << today) != 0 && current >= start && current < end
+    } else {
+        (days & (1 << today) != 0 && current >= start)
+            || (days & (1 << yesterday) != 0 && current < end)
+    }
+}
+
 impl ScheduleIndex {
     pub(crate) fn build(schedules: &[DeviceSchedule]) -> Result<Self, String> {
         let mut index = Self::default();
@@ -246,9 +322,6 @@ impl ScheduleIndex {
             }
             let start = minute(&schedule.start_time)?;
             let end = minute(&schedule.end_time)?;
-            if start == end {
-                return Err("Schedule start and end must differ".into());
-            }
             if schedule.days.is_empty() {
                 return Err("Schedule requires at least one day".into());
             }
@@ -281,14 +354,9 @@ impl ScheduleIndex {
         let today = now.weekday().num_days_from_monday();
         let yesterday = (today + 6) % 7;
         let current = now.hour() * 60 + now.minute();
-        self.mac_block_windows.iter().any(|&(days, start, end)| {
-            if start < end {
-                days & (1 << today) != 0 && current >= start && current < end
-            } else {
-                (days & (1 << today) != 0 && current >= start)
-                    || (days & (1 << yesterday) != 0 && current < end)
-            }
-        })
+        self.mac_block_windows
+            .iter()
+            .any(|&(days, start, end)| window_matches(days, start, end, today, yesterday, current))
     }
     pub(crate) fn evaluate(
         &self,
@@ -299,21 +367,17 @@ impl ScheduleIndex {
         let today = now.weekday().num_days_from_monday();
         let yesterday = (today + 6) % 7;
         let current = now.hour() * 60 + now.minute();
-        [Some(ip), mac]
-            .into_iter()
-            .flatten()
-            .filter_map(|id| self.by_device.get(id))
-            .flatten()
-            .filter(|s| {
-                if s.start < s.end {
-                    s.days & (1 << today) != 0 && current >= s.start && current < s.end
-                } else {
-                    (s.days & (1 << today) != 0 && current >= s.start)
-                        || (s.days & (1 << yesterday) != 0 && current < s.end)
-                }
-            })
-            .min_by_key(|s| s.order)
-            .map(|s| s.policy.as_str())
+        let active_for = |id: &str| {
+            self.by_device
+                .get(id)
+                .into_iter()
+                .flatten()
+                .filter(|s| window_matches(s.days, s.start, s.end, today, yesterday, current))
+                .min_by_key(|s| s.order)
+                .map(|s| s.policy.as_str())
+        };
+        // Prefer active MAC schedules over IP schedules to match static policy precedence.
+        mac.and_then(active_for).or_else(|| active_for(ip))
     }
 }
 
