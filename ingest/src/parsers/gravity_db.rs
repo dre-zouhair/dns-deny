@@ -55,7 +55,7 @@ pub fn parse_limited<P: AsRef<Path>>(
                 } else {
                     continue;
                 }
-            } else if regex::Regex::new(&domain).is_ok_and(|re| !re.is_match("")) {
+            } else if super::is_valid_dns_regex(&domain) {
                 // Pi-hole regexes are POSIX ERE; skip any that aren't valid
                 // Rust regexes or that match the empty string (match-all).
                 domain

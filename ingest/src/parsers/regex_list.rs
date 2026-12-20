@@ -17,7 +17,7 @@ pub fn parse_limited(
             continue;
         }
 
-        if regex::Regex::new(line).is_ok_and(|re| !re.is_match("")) {
+        if super::is_valid_dns_regex(line) {
             if rules.len() >= max_rules {
                 return Err(crate::IngestError::LimitExceeded("source rule count"));
             }
@@ -43,5 +43,12 @@ mod tests {
         );
         assert_eq!(rules.len(), 1, "{rules:?}");
         assert_eq!(rules[0].pattern, r"^ads\.example\.com$");
+    }
+
+    #[test]
+    fn test_rejects_oversized_regex() {
+        // Case-insensitive compilation of large bounded repetitions blows past 1 MiB.
+        let huge = "a{1000}b{1000}c{1000}".repeat(5);
+        assert!(parse(&huge, RuleAction::Deny).is_empty());
     }
 }

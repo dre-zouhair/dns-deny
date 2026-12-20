@@ -428,9 +428,13 @@ impl BlocklistUpdater {
         tokio::task::spawn_blocking(move || {
             let _permit = compile_permit;
             if regex {
-                RegexFilter::new(std::slice::from_ref(&pattern), &[]).map_err(|error| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
-                })?;
+                regex::RegexBuilder::new(&pattern)
+                    .case_insensitive(true)
+                    .size_limit(1024 * 1024)
+                    .build()
+                    .map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+                    })?;
                 let mut next_allows: HashSet<String> = allows.iter().cloned().collect();
                 let mut next_denies: HashSet<String> = denies.iter().cloned().collect();
                 match action {
@@ -1367,21 +1371,30 @@ impl BlocklistUpdater {
         let keep_valid = |patterns: Vec<String>| -> Vec<String> {
             patterns
                 .into_iter()
-                .filter(
-                    |pattern| match RegexFilter::new(std::slice::from_ref(pattern), &[]) {
+                .filter(|pattern| {
+                    match regex::RegexBuilder::new(pattern)
+                        .case_insensitive(true)
+                        .size_limit(1024 * 1024)
+                        .build()
+                    {
                         Ok(_) => true,
                         Err(error) => {
                             warn!("Skipping invalid regex rule {:?}: {}", pattern, error);
                             false
                         }
-                    },
-                )
+                    }
+                })
                 .collect()
         };
         // Fast path also avoids compiling every ordinary rule individually.
+        // Only run keep_valid on syntax errors; CompiledTooBig must fail fast
+        // rather than recompiling every pattern one by one.
         match RegexFilter::new(&allow, &deny) {
             Ok(filter) => Ok(filter),
-            Err(_) => RegexFilter::new(&keep_valid(allow), &keep_valid(deny)),
+            Err(regex::Error::Syntax(_)) => {
+                RegexFilter::new(&keep_valid(allow), &keep_valid(deny))
+            }
+            Err(error) => Err(error),
         }
     }
 

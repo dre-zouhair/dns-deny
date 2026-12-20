@@ -1,6 +1,9 @@
 use hickory_proto::rr::Name;
 use regex::{RegexSet, RegexSetBuilder};
 
+pub const MAX_REGEX_SET_BYTES: usize = 10 * 1024 * 1024;
+const MAX_REGEX_SETS: usize = 8;
+
 pub struct RegexFilter {
     allow_set: Vec<RegexSet>,
     deny_set: Vec<RegexSet>,
@@ -26,10 +29,11 @@ impl RegexFilter {
                 return Ok(());
             }
             if *remaining == 0 {
-                return Err(regex::Error::CompiledTooBig(80 * 1024 * 1024));
+                return Err(regex::Error::CompiledTooBig(MAX_REGEX_SET_BYTES));
             }
             match RegexSetBuilder::new(patterns)
                 .case_insensitive(true)
+                .size_limit(MAX_REGEX_SET_BYTES)
                 .build()
             {
                 Ok(set) => {
@@ -37,6 +41,7 @@ impl RegexFilter {
                     *remaining -= 1;
                     Ok(())
                 }
+                Err(error @ regex::Error::Syntax(_)) => Err(error),
                 Err(error) if patterns.len() == 1 => Err(error),
                 Err(_) => {
                     let middle = patterns.len() / 2;
@@ -47,9 +52,25 @@ impl RegexFilter {
         }
         let mut allow_set = Vec::new();
         let mut deny_set = Vec::new();
-        let mut remaining = 8;
-        compile(allow_patterns, &mut allow_set, &mut remaining)?;
-        compile(deny_patterns, &mut deny_set, &mut remaining)?;
+        // Compile the smaller side first with up to half the budget when both are
+        // non-empty, rolling unused slots over to the larger side so neither starves.
+        let both = !allow_patterns.is_empty() && !deny_patterns.is_empty();
+        let first_budget = if both {
+            MAX_REGEX_SETS / 2
+        } else {
+            MAX_REGEX_SETS
+        };
+        if allow_patterns.len() <= deny_patterns.len() {
+            let mut allow_remaining = first_budget;
+            compile(allow_patterns, &mut allow_set, &mut allow_remaining)?;
+            let mut deny_remaining = (MAX_REGEX_SETS - first_budget) + allow_remaining;
+            compile(deny_patterns, &mut deny_set, &mut deny_remaining)?;
+        } else {
+            let mut deny_remaining = first_budget;
+            compile(deny_patterns, &mut deny_set, &mut deny_remaining)?;
+            let mut allow_remaining = (MAX_REGEX_SETS - first_budget) + deny_remaining;
+            compile(allow_patterns, &mut allow_set, &mut allow_remaining)?;
+        }
         Ok(Self {
             allow_set,
             deny_set,
@@ -135,5 +156,11 @@ mod tests {
         let filter = RegexFilter::new(&[], &[r"^Ads\.".to_string()]).unwrap();
         let name = Name::from_str("ads.example.com.").unwrap();
         assert!(filter.check_deny(&name));
+    }
+
+    #[test]
+    fn test_syntax_error_returns_syntax_variant_immediately() {
+        let err = RegexFilter::new(&["^ok$".to_string()], &["(unclosed".to_string()]);
+        assert!(matches!(err, Err(regex::Error::Syntax(_))));
     }
 }
