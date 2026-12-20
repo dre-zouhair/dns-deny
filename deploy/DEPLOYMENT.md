@@ -10,7 +10,7 @@ and configure HTTPS administration.
 Build for your [architecture](DEBIAN_PACKAGING.md), then install the matching file:
 
 ```bash
-sudo apt install ./target/dns-deny_1.0.0_amd64.deb
+sudo apt install ./target/dns-deny_0.2.0_amd64.deb
 sudoedit /etc/dns-deny/config.toml
 ```
 

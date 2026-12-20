@@ -12,11 +12,11 @@ sudo apt-get install -y build-essential pkg-config dpkg-dev
 Follow the linked architecture guide for native/cross compiler and linker setup.
 A package must match the target OS userspace and libc as well as its processor.
 
-| Target system | Prerequisites | Build command | Package (version 1.0.0) |
+| Target system | Prerequisites | Build command | Package (version 0.2.0) |
 | --- | --- | --- | --- |
-| AMD64 / x86-64 Linux | [Native AMD64 host](https://dns-deny.larandj.com/install/amd64.html#toolchain) | `make release-deb` | `target/dns-deny_1.0.0_amd64.deb` |
-| ARM64 / AArch64 Linux | [Native or cross-build toolchain](https://dns-deny.larandj.com/install/arm64.html#toolchain) | `make release-deb-arm64` | `target/dns-deny_1.0.0_arm64.deb` |
-| Original Pi Zero / Zero W | [ARMv6 toolchain](https://dns-deny.larandj.com/install/pi-zero.html#toolchain) | `make release-deb-pi-zero` | `target/dns-deny_1.0.0_pi-zero_armhf.deb` |
+| AMD64 / x86-64 Linux | [Native AMD64 host](https://dns-deny.larandj.com/install/amd64.html#toolchain) | `make release-deb` | `target/dns-deny_0.2.0_amd64.deb` |
+| ARM64 / AArch64 Linux | [Native or cross-build toolchain](https://dns-deny.larandj.com/install/arm64.html#toolchain) | `make release-deb-arm64` | `target/dns-deny_0.2.0_arm64.deb` |
+| Original Pi Zero / Zero W | [ARMv6 toolchain](https://dns-deny.larandj.com/install/pi-zero.html#toolchain) | `make release-deb-pi-zero` | `target/dns-deny_0.2.0_pi-zero_armhf.deb` |
 
 The AMD64 script builds for the host; ARM64 and Pi Zero use explicit Rust targets.
 
@@ -28,9 +28,9 @@ Append `-no-api` (dashboard only, with its HTTP admin server) or `-api-only`
 
 | Variant | AMD64 filename | Pi Zero filename |
 | --- | --- | --- |
-| Full | `dns-deny_1.0.0_amd64.deb` | `dns-deny_1.0.0_pi-zero_armhf.deb` |
-| Dashboard only | `dns-deny_1.0.0_no-api_amd64.deb` | `dns-deny_1.0.0_pi-zero_no-api_armhf.deb` |
-| JSON API only | `dns-deny_1.0.0_api-only_amd64.deb` | `dns-deny_1.0.0_pi-zero_api-only_armhf.deb` |
+| Full | `dns-deny_0.2.0_amd64.deb` | `dns-deny_0.2.0_pi-zero_armhf.deb` |
+| Dashboard only | `dns-deny_0.2.0_no-api_amd64.deb` | `dns-deny_0.2.0_pi-zero_no-api_armhf.deb` |
+| JSON API only | `dns-deny_0.2.0_api-only_amd64.deb` | `dns-deny_0.2.0_pi-zero_api-only_armhf.deb` |
 
 For ARM64, replace `_amd64.deb` with `_arm64.deb`. All packages appear in `target/`.
 
