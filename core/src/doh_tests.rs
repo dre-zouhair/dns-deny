@@ -179,7 +179,7 @@ async fn doh_validates_signatures_denials_and_rejects_tampering_despite_ad() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let transport = DohTransport {
         client: Client::builder().no_proxy().build().unwrap(),
-        url: format!("http://{}/dns-query", listener.local_addr().unwrap()),
+        urls: vec![format!("http://{}/dns-query", listener.local_addr().unwrap())],
     };
     let mut anchors = TrustAnchors::empty();
     anchors.insert(&zone.key.to_public_key().unwrap());
@@ -238,4 +238,88 @@ async fn doh_validates_signatures_denials_and_rejects_tampering_despite_ad() {
         }
     }
     server.abort();
+}
+
+#[tokio::test]
+async fn doh_transport_fails_over_to_secondary_upstream() {
+    let failing = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let failing_url = format!("http://{}/dns-query", failing.local_addr().unwrap());
+    let failing_server = tokio::spawn(async move {
+        let (mut socket, _) = failing.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = socket.read(&mut buf).await;
+        let _ = socket
+            .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+    });
+
+    let healthy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let healthy_url = format!("http://{}/dns-query", healthy.local_addr().unwrap());
+    let healthy_server = tokio::spawn(async move {
+        let (mut socket, _) = healthy.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        let header_end = loop {
+            let mut buffer = [0; 4096];
+            let length = socket.read(&mut buffer).await.unwrap();
+            assert!(length > 0);
+            bytes.extend_from_slice(&buffer[..length]);
+            if let Some(pos) = bytes.windows(4).position(|v| v == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header = String::from_utf8_lossy(&bytes[..header_end]);
+        let length: usize = header
+            .lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().unwrap())
+            })
+            .unwrap();
+        let received = bytes.len() - header_end;
+        if received < length {
+            bytes.resize(header_end + length, 0);
+            socket
+                .read_exact(&mut bytes[header_end + received..])
+                .await
+                .unwrap();
+        }
+        let request = Message::from_bytes(&bytes[header_end..header_end + length]).unwrap();
+        let mut response = Message::response(request.id, request.op_code);
+        response.add_query(request.queries[0].clone());
+        response.add_answer(Record::from_rdata(
+            request.queries[0].name.clone(),
+            60,
+            RData::A(A::new(192, 0, 2, 42)),
+        ));
+        let wire = response.to_vec().unwrap();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    wire.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        socket.write_all(&wire).await.unwrap();
+    });
+
+    let transport = DohTransport {
+        client: Client::builder().no_proxy().build().unwrap(),
+        urls: vec![failing_url, healthy_url],
+    };
+    let mut request = Message::query();
+    request.add_query(Query::query(
+        Name::from_ascii("failover.example.").unwrap(),
+        RecordType::A,
+    ));
+    let wire = request.to_vec().unwrap();
+    let response = transport.query_encoded(&request, wire).await.unwrap();
+    assert_eq!(response.response_code, ResponseCode::NoError);
+    assert_eq!(response.answers.len(), 1);
+
+    failing_server.abort();
+    healthy_server.abort();
 }

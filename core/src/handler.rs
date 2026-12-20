@@ -882,10 +882,7 @@ impl DnsHandler {
                     |error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) },
                 )
             } else {
-                let wire = msg
-                    .to_vec()
-                    .map_err(|error| format!("Cannot encode DoH query: {error}"))?;
-                doh.query(&wire).await
+                doh.query_message(&msg).await
             };
             match result {
                 Ok(res) => {

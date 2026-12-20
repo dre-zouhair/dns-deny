@@ -256,13 +256,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let doh_client_slot = {
         let conf = config.load();
         let client = if conf.encrypted_upstream_enabled {
+            let mut urls = Vec::with_capacity(1 + conf.doh_upstreams.len());
+            urls.push(conf.encrypted_upstream_url.clone());
+            urls.extend(conf.doh_upstreams.iter().cloned());
             info!(
-                "Initializing DNS-over-HTTPS (DoH) upstream at: {}",
-                conf.encrypted_upstream_url
+                "Initializing DNS-over-HTTPS (DoH) upstream(s): {:?}",
+                urls
             );
-            Some(Arc::new(core_dns::doh::DohClient::new(
-                conf.encrypted_upstream_url.clone(),
-            )?))
+            Some(Arc::new(core_dns::doh::DohClient::with_upstreams(urls)?))
         } else {
             None
         };

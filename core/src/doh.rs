@@ -12,6 +12,9 @@ use reqwest::Client;
 use tracing::debug;
 
 pub const MAX_DOH_MESSAGE_BYTES: usize = 65_535;
+const DOH_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const DOH_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const DOH_VALIDATION_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DohConfigError {
@@ -40,7 +43,7 @@ impl fmt::Debug for DohClient {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("DohClient")
-            .field("url", &self.transport.url)
+            .field("urls", &self.transport.urls)
             .finish()
     }
 }
@@ -48,7 +51,7 @@ impl fmt::Debug for DohClient {
 #[derive(Clone, Debug)]
 struct DohTransport {
     client: Client,
-    url: String,
+    urls: Vec<String>,
 }
 
 impl DnsHandle for DohTransport {
@@ -60,7 +63,7 @@ impl DnsHandle for DohTransport {
         Box::pin(futures_util::stream::once(async move {
             let wire = request.to_vec()?;
             let response = transport
-                .query(&wire)
+                .query_encoded(&request, wire)
                 .await
                 .map_err(|error| NetError::from(error.to_string()))?;
             Ok(DnsResponse::from_message(response)?)
@@ -68,30 +71,54 @@ impl DnsHandle for DohTransport {
     }
 }
 
+fn validate_doh_url(url: &str) -> Result<(), DohConfigError> {
+    let parsed =
+        reqwest::Url::parse(url).map_err(|error| DohConfigError::InvalidUrl(error.to_string()))?;
+    if parsed.scheme() != "https" {
+        return Err(DohConfigError::InvalidUrl(
+            "scheme must be https".to_string(),
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(DohConfigError::InvalidUrl("host is required".to_string()));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(DohConfigError::InvalidUrl(
+            "embedded username/password are not allowed".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 impl DohClient {
     pub fn new(url: String) -> Result<Self, DohConfigError> {
-        let parsed = reqwest::Url::parse(&url)
-            .map_err(|error| DohConfigError::InvalidUrl(error.to_string()))?;
-        if parsed.scheme() != "https" {
-            return Err(DohConfigError::InvalidUrl(
-                "scheme must be https".to_string(),
-            ));
+        Self::with_upstreams(vec![url])
+    }
+
+    pub fn with_upstreams(urls: Vec<String>) -> Result<Self, DohConfigError> {
+        let mut unique_urls = Vec::new();
+        for url in urls {
+            validate_doh_url(&url)?;
+            if !unique_urls.contains(&url) {
+                unique_urls.push(url);
+            }
         }
-        if parsed.host_str().is_none_or(str::is_empty) {
-            return Err(DohConfigError::InvalidUrl("host is required".to_string()));
-        }
-        if !parsed.username().is_empty() || parsed.password().is_some() {
+        if unique_urls.is_empty() {
             return Err(DohConfigError::InvalidUrl(
-                "embedded username/password are not allowed".to_string(),
+                "at least one DoH URL is required".to_string(),
             ));
         }
         let client = Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
+            .connect_timeout(DOH_CONNECT_TIMEOUT)
+            .timeout(DOH_REQUEST_TIMEOUT)
             .build()
             .map_err(|error| DohConfigError::ClientBuild(error.to_string()))?;
-        let transport = DohTransport { client, url };
+        let transport = DohTransport {
+            client,
+            urls: unique_urls,
+        };
         let validator = DnssecDnsHandle::new(transport.clone());
         Ok(Self {
             transport,
@@ -100,7 +127,15 @@ impl DohClient {
     }
 
     pub fn url(&self) -> &str {
-        &self.transport.url
+        self.transport
+            .urls
+            .first()
+            .map(String::as_str)
+            .unwrap_or_default()
+    }
+
+    pub fn urls(&self) -> &[String] {
+        &self.transport.urls
     }
 
     pub async fn query_validated(&self, request: Message) -> Result<Message, NetError> {
@@ -109,7 +144,7 @@ impl DohClient {
             .as_ref()
             .is_some_and(|edns| edns.flags().dnssec_ok);
         let result = tokio::time::timeout(
-            Duration::from_secs(5),
+            DOH_VALIDATION_TIMEOUT,
             self.validator
                 .send(DnsRequest::new(request, DnsRequestOptions::default()))
                 .next(),
@@ -118,6 +153,14 @@ impl DohClient {
         .map_err(|_| NetError::from("DoH DNSSEC validation timed out"))?
         .ok_or_else(|| NetError::from("DoH validator returned no response"))?;
         Ok(crate::dnssec::validated_message(result)?.maybe_strip_dnssec_records(dnssec_ok))
+    }
+
+    pub async fn query_message(
+        &self,
+        request: &Message,
+    ) -> Result<Message, Box<dyn std::error::Error + Send + Sync>> {
+        let wire = request.to_vec()?;
+        self.transport.query_encoded(request, wire).await
     }
 
     pub async fn query(
@@ -135,17 +178,51 @@ impl DohTransport {
         request_bytes: &[u8],
     ) -> Result<Message, Box<dyn std::error::Error + Send + Sync>> {
         let request = Message::from_bytes(request_bytes)?;
+        self.query_encoded(&request, request_bytes.to_vec()).await
+    }
+
+    async fn query_encoded(
+        &self,
+        request: &Message,
+        request_bytes: Vec<u8>,
+    ) -> Result<Message, Box<dyn std::error::Error + Send + Sync>> {
         if request.message_type != MessageType::Query || request.queries.len() != 1 {
             return Err("DoH request must be a single DNS query".into());
         }
-        debug!("Sending DoH request to {}", self.url);
+        let mut last_error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
+        let last_index = self.urls.len().saturating_sub(1);
+        let mut request_bytes = Some(request_bytes);
+        for (idx, url) in self.urls.iter().enumerate() {
+            let body = if idx == last_index {
+                request_bytes.take().unwrap_or_default()
+            } else {
+                request_bytes.as_ref().cloned().unwrap_or_default()
+            };
+            match self.query_single(url, request, body).await {
+                Ok(response) => return Ok(response),
+                Err(error) => {
+                    debug!("DoH request to {} failed: {}", url, error);
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| "no DoH upstream configured".into()))
+    }
+
+    async fn query_single(
+        &self,
+        url: &str,
+        request: &Message,
+        request_bytes: Vec<u8>,
+    ) -> Result<Message, Box<dyn std::error::Error + Send + Sync>> {
+        debug!("Sending DoH request to {}", url);
 
         let response = self
             .client
-            .post(&self.url)
+            .post(url)
             .header("content-type", "application/dns-message")
             .header("accept", "application/dns-message")
-            .body(request_bytes.to_vec())
+            .body(request_bytes)
             .send()
             .await?;
 
@@ -176,7 +253,7 @@ impl DohTransport {
             body.extend_from_slice(&chunk);
         }
         let response = Message::from_bytes(&body)?;
-        validate_response(&request, response)
+        validate_response(request, response)
     }
 }
 
@@ -217,6 +294,26 @@ mod tests {
         assert!(DohClient::new("https://user:pass@dns.example/dns-query".to_string()).is_err());
         assert!(DohClient::new("https://".to_string()).is_err());
         assert!(DohClient::new("https://dns.example/dns-query".to_string()).is_ok());
+    }
+
+    #[test]
+    fn with_upstreams_validates_all_and_deduplicates() {
+        assert!(DohClient::with_upstreams(vec![]).is_err());
+        assert!(
+            DohClient::with_upstreams(vec![
+                "https://dns1.example/dns-query".to_string(),
+                "http://insecure.example/dns-query".to_string(),
+            ])
+            .is_err()
+        );
+        let client = DohClient::with_upstreams(vec![
+            "https://dns1.example/dns-query".to_string(),
+            "https://dns1.example/dns-query".to_string(),
+            "https://dns2.example/dns-query".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(client.url(), "https://dns1.example/dns-query");
+        assert_eq!(client.urls().len(), 2);
     }
 
     #[test]
